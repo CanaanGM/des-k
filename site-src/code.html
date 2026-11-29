@@ -1,0 +1,285 @@
+eyebrow: des-k · the code
+headline: Why each <em>unsafe</em> call is sound
+lede: des-k's whole job is talking to Windows, and Rust can't check a call into Windows. Each such call sits in an <code>unsafe</code> block, and the line above it links to a section here. Each section is one kind of call: why des-k needs it, and what the code makes sure of before it calls.
+pills: For <b>developers</b> | Written in <b>Rust</b> | One section per <b>kind of call</b> | Checked against <b>0.10.0</b>
+status: draft
+updated: 2026-11-29
+related: <a href="https://canaangm.github.io/des-k/how-it-works.html">How it works</a> | <a href="https://github.com/CanaanGM/des-k">The code on GitHub</a> | <a href="https://github.com/CanaanGM/des-k/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
+link: https://canaangm.github.io/des-k/code.html
+seo_title: Why each unsafe call in des-k is sound
+description: The reasons behind every unsafe block in des-k's Rust code: one section per kind of Windows call, and the rules every change keeps.
+og_type: article
+og_title: Why each unsafe call in des-k is sound
+og_description: One section per kind of Windows call in des-k, and the rules every change keeps.
+footnote: des-k is free software by CanaanGM, under the <a href="https://github.com/CanaanGM/des-k/blob/main/LICENSE">GNU GPL 3.0 or later</a>. Copyright (C) 2026 CanaanGM.
+---
+<section class="card">
+  <p class="kicker">Read first</p>
+  <h2>How do I read this page?</h2>
+  <p>des-k's code is losing its comments, one part at a time. Names and small functions say what the code does. The one line that stays is a link above each <code>unsafe</code> block, like this:</p>
+  <pre><code>fn still_open(raw_window: isize) -&gt; bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { IsWindow(Some(HWND(raw_window as *mut _))) }.as_bool()
+}</code></pre>
+  <p>The link names the kind of call. Many calls share one reason, so the reason is written once, here, and every call of that kind links to it.</p>
+  <p>A test fails when an <code>unsafe</code> block has no link, or links to a section that doesn't exist. Nothing checks the words, though. If you change an <code>unsafe</code> call, read its section again and fix it when it no longer fits.</p>
+</section>
+
+<section class="card" id="plain-values">
+  <p class="kicker">Kind of call</p>
+  <h2>Calls that take only numbers</h2>
+  <p>Examples: <code>GetTickCount</code>, <code>GetSystemMetrics</code>, <code>GetCurrentThreadId</code>, <code>GetCurrentProcess</code>, <code>GetForegroundWindow</code>, <code>GetSysColor</code>.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> the <code>windows</code> crate marks every Windows function <code>unsafe</code>, because it can't tell which ones read or write memory.</p>
+  <p><strong>What keeps it sound:</strong> these calls take plain numbers, or nothing, and give a number back. No pointer goes in, so nothing des-k passes can make Windows read or write the wrong memory.</p>
+  <p><code>GetCurrentProcess</code> gives back a fixed number that stands for des-k's own process. It isn't a handle des-k has to close. <code>GetModuleHandleW</code> with no name gives back des-k's own program the same way, and des-k never frees it. Windows shares the cursor <code>LoadCursorW</code> gives back for a system cursor, such as <code>IDC_ARROW</code>, so des-k never frees that either.</p>
+</section>
+
+<section class="card" id="window-handles">
+  <p class="kicker">Kind of call</p>
+  <h2>Calls that take a window or a screen</h2>
+  <p>Examples: <code>IsWindow</code>, <code>GetAncestor</code>, <code>MonitorFromWindow</code>, <code>SetWindowPos</code>.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> a window handle (<code>HWND</code>) or a screen handle (<code>HMONITOR</code>) looks like a pointer to Rust, so Rust can't know it is valid.</p>
+  <p><strong>What keeps it sound:</strong> a handle is only a number that Windows looks up. It points into Windows' own tables, never into des-k's memory. Windows checks every handle it is given, so a closed or made up one makes the call fail, and nothing is written. des-k treats every such call as one that can fail: it logs the failure and skips that window.</p>
+  <p>Windows may also refuse to move focus to a window. That call then returns false and changes nothing.</p>
+  <p>Windows can give a closed window's handle to a new window. So des-k's lists drop a window as soon as <code>IsWindow</code> says it is gone, and a new window that gets the old number is never shown or hidden by mistake.</p>
+</section>
+
+<section class="card" id="buffers">
+  <p class="kicker">Kind of call</p>
+  <h2>Calls that read or write des-k's memory</h2>
+  <p>Examples: <code>GetWindowTextW</code>, <code>GetWindowPlacement</code>, <code>GetMonitorInfoW</code>, <code>QueryDisplayConfig</code>, <code>DisplayConfigGetDeviceInfo</code>, <code>RegGetValueW</code>, <code>SystemParametersInfoW</code>, <code>DwmSetWindowAttribute</code>, <code>GetRawInputData</code>, <code>HidP_GetUsages</code>.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> des-k hands Windows a place in its own memory to fill: a text buffer, a number, or a struct. If Windows thought that place was bigger than it is, it would write past its end. A few calls read from des-k's memory instead, and the same goes for reading past the end.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>Every buffer is a live Rust value that outlives the call, and Windows is told its real size. A slice passes its own length. A struct passes its size in the field Windows reads, such as <code>cbSize</code> or a header's <code>size</code>, set right before the call.</li>
+    <li>Where a call fills a list, each count is cut to its slice's length before the call, so Windows never writes more entries than fit.</li>
+    <li>Where Windows can write a short or a long form of a struct, des-k passes the long form, so either fits.</li>
+    <li>des-k reads back only as much as Windows says it wrote, such as the length a text call returns.</li>
+    <li>Where Windows reads from des-k, such as a registry value to write or a window attribute to set, it is told the value's real size. A name it reads is a wide string that ends in a zero and outlives the call.</li>
+    <li>Some structs hold a union: one place in memory with more than one form, such as a raw input device's info or a HID value's usage. Every form des-k reads holds only plain numbers, so any bytes there read as some number, never as a bad pointer. des-k trusts what it read only for a device of the type it asked for, or in the form a flag beside it names, such as <code>IsRange</code>.</li>
+  </ul>
+  <p>Many of these calls take a window or a screen too. Then the line above them links here and to <a href="#window-handles">the handle section</a>.</p>
+</section>
+
+<section class="card" id="raw-pointers">
+  <p class="kicker">Kind of call</p>
+  <h2>Reading through a raw pointer</h2>
+  <p>Examples: a callback that reaches des-k's own list through the number Windows hands back, and a <code>RECT</code> Windows passes to it.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> Rust can't know where a raw pointer points or how long that memory lives. Reading through it is only sound when the code knows both.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>A list that des-k passes through a callback's number lives on the stack of the function that started the call. Windows calls the callback only before that call returns, on the same thread, so the list is alive and nothing else touches it.</li>
+    <li>A pointer Windows passes to a callback, such as a screen's <code>RECT</code>, the keyboard hook's <code>KBDLLHOOKSTRUCT</code>, or the one a <code>WM_DPICHANGED</code> or <code>WM_DRAWITEM</code> message carries, is Windows' own and lives for that one call. des-k copies what it needs and keeps no pointer. A <code>WM_GETMINMAXINFO</code> message carries one too: the settings page writes its least size into it during that call, and keeps no pointer either.</li>
+    <li>Memory Windows hands back, such as a logon session's data or an app id's text, is read once, before des-k frees it, and never after. A logon session's data is read only when Windows says it wrote the whole struct, and read without counting on its alignment.</li>
+    <li>A struct that heads a buffer of a size Windows names, such as a device's interface detail or a raw input packet, sits in a buffer of 8 byte numbers at least that big, and never smaller than the struct. So its start is aligned, and reading or writing its first fields stays inside the buffer.</li>
+    <li>An exe's version info is read into a buffer des-k owns. <code>VerQueryValueW</code> hands back a pointer into that buffer and a length, and des-k reads that many entries while the buffer is alive. A Store package's full name is read the same way, through the pointer that <code>FindPackagesByPackageFamily</code> writes into des-k's buffer.</li>
+    <li>A bitmap made with <code>CreateDIBSection</code> gets pixels that Windows allocates, its width times its height in 32 bit values. des-k reads or writes them through a slice of exactly that many, made after the call succeeds, while the bitmap is alive. A desktop picture is copied into one with a count that is never more than that many, and never more than the picture holds.</li>
+    <li>A touchpad's reports are read as bytes over that same buffer: from where the reports start to the size Windows says it wrote, and only when every report it counts fits.</li>
+    <li>A touchpad's report description is a list of bytes des-k keeps for as long as it knows that touchpad. The HID parser gets a pointer to its start, and the list is never resized once read, so that pointer stays good.</li>
+    <li>A hex box on the settings page reads the clipboard's text through the pointer <code>GlobalLock</code> gives back. It reads only up to the first zero, and never past the size <code>GlobalSize</code> names, while the memory is locked, then copies the text into its own string. Text it puts on the clipboard is copied into memory <code>GlobalAlloc</code> made for exactly that text and its ending zero.</li>
+  </ul>
+</section>
+
+<section class="card" id="owned-handles">
+  <p class="kicker">Kind of call</p>
+  <h2>Handles and memory des-k must give back</h2>
+  <p>Examples: <code>OpenProcess</code> and <code>CloseHandle</code>, des-k's own process token, a SetupAPI device list, a registry key, the text <code>PropVariantToStringAlloc</code> allocates, a logon session's data, the log file.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> Windows gives des-k a handle or a block of memory that des-k now owns. Rust can't see that ownership, so nothing stops a handle being closed twice, used after it is closed, or never closed.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>Each one is given back once, with the call Windows names for it, right after its last use in the same function, on every path that got one.</li>
+    <li>A handle that lives longer, such as a SetupAPI device list, sits in a struct whose <code>Drop</code> gives it back, so it goes even when a later step returns early.</li>
+    <li>Nothing keeps a copy of a handle or a pointer after it is given back.</li>
+    <li>A live preview the overview registers with <code>DwmRegisterThumbnail</code> sits in a <code>LivePreview</code>, whose <code>Drop</code> unregisters it. It is moved or measured only while that value is alive. A screen drops its previews before it destroys the popup they draw into.</li>
+    <li>The clipboard is opened and closed in the same function, on every path that opened it. The memory behind <code>GetClipboardData</code> stays the clipboard's: des-k only locks it while it reads, and never frees it. Memory des-k allocates for the clipboard is freed on every path where the clipboard didn't take it. Once <code>SetClipboardData</code> succeeds, the clipboard owns that memory, so des-k never frees it or touches it again.</li>
+    <li>The log file's handle is handed to Windows as the process's standard output and error. When the log rolls over to a new file, des-k reads the old handle first, sets the new one, and only then closes the old one. The last one closes when des-k ends.</li>
+  </ul>
+</section>
+
+<section class="card" id="drawing">
+  <p class="kicker">Kind of call</p>
+  <h2>Drawing with GDI and GDI+</h2>
+  <p>Examples: <code>GetDC</code> and <code>ReleaseDC</code>, <code>BeginPaint</code>, <code>CreateCompatibleDC</code>, <code>SelectObject</code>, <code>CreateFontW</code>, <code>TextOutW</code>, GDI+'s <code>GdipCreatePath</code> and <code>GdipFillPath</code>, <code>UpdateLayeredWindow</code>.</p>
+  <p><strong>Why des-k needs them:</strong> des-k draws its own windows, such as the indicator, the finder, the overview and the settings page. Text goes through GDI. Shapes go through GDI+, which smooths their edges.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> a device context (a DC), a font, a bitmap or a GDI+ object is a handle or a raw pointer that Windows made. Rust can't see who owns it, whether it is still alive, or what is selected into a DC. Pixels GDI+ reads through a pointer must stay alive while it reads them.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>Every DC, bitmap, brush, pen, path and image des-k makes is given back once, in the same function, on every path. <code>GetDC</code> goes with <code>ReleaseDC</code>, <code>BeginPaint</code> with <code>EndPaint</code>, a DC des-k made with <code>DeleteDC</code>, and an object with <code>DeleteObject</code> or GDI+'s own delete.</li>
+    <li>An object selected into a DC is swapped back out, by selecting the old one again, before it is deleted. So a DC never holds a deleted object.</li>
+    <li>Fonts live longer. des-k makes each font once per scale and keeps it for the whole run, in a list whose <code>Drop</code> deletes them all. A single font made with <code>font</code> belongs to its caller, who deletes it.</li>
+    <li>A <code>Canvas</code> owns its GDI+ drawing object and deletes it when dropped. A canvas that only measures has none. GDI+ checks every object it is given, so a null one from a failed create makes the call fail and draws nothing.</li>
+    <li>GDI text on a DC that GDI+ draws on goes through GDI+'s own handle to that DC. des-k takes it right before the text and gives it back right after.</li>
+    <li>A GDI+ bitmap made over a picture's pixels reads them in place. des-k checks first that the picture holds exactly its width times its height in pixels. It disposes of the bitmap before the function returns, while the picture is still borrowed.</li>
+    <li>A desktop picture stays selected into a memory DC of its own for as long as des-k keeps it. Its <code>Drop</code> selects the old bitmap back in, then deletes the picture's bitmap and the DC.</li>
+    <li>The overview's shadow pictures live for the whole run too. Each is a memory DC with its bitmap selected, made once per scale and strength and never deleted.</li>
+    <li>A see through popup draws into a bitmap whose pixels Windows allocated. The GDI+ image over those pixels is disposed of before the bitmap is deleted.</li>
+    <li>An icon des-k reads from an app's window or its window class belongs to that app. The one <code>LoadIconW</code> gives for <code>IDI_APPLICATION</code> is shared by Windows. des-k only draws them and never destroys one.</li>
+    <li>The brush behind the text box of the finder and of the settings page lives as long as its color. Both ask for the same brush. des-k keeps it, and deletes the old one only when the theme changes the color.</li>
+    <li>A region handed to <code>SetWindowRgn</code> belongs to that window from then on, so des-k never deletes it.</li>
+    <li>The tray draws its own icon from pixels des-k holds: <code>CreateBitmap</code> reads exactly the side times the side in 32 bit values for the colors, and a mask of whole 16 bit rows, which Windows ignores beside the alpha but still requires. Both lists outlive the call. <code>CreateIconIndirect</code> copies both bitmaps, so des-k deletes them right after. The tray keeps its icon while it shows it, and destroys the old one only when it draws the next.</li>
+    <li>A digit for the tray is read with <code>GetGlyphOutlineW</code>: once for its size, then into a buffer of exactly that size. Its rows are padded to whole 4 byte steps, so des-k reads each row at that step, and only the glyph's width of it.</li>
+    <li>Calls that measure text or read a DC's state, such as <code>GetTextExtentPoint32W</code> or <code>GetClipBox</code>, fill a struct des-k owns, as in <a href="#buffers">the buffers section</a>.</li>
+  </ul>
+</section>
+
+<section class="card" id="callbacks">
+  <p class="kicker">Kind of call</p>
+  <h2>Functions Windows calls back</h2>
+  <p>Examples: the callbacks of <code>EnumWindows</code> and <code>EnumDisplayMonitors</code>, and the win event hooks that hear a window show or uncloak. Also the low level keyboard hook, and the window procedures of des-k's own windows, such as the indicator and the hidden message only windows.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> Windows calls these functions itself, with arguments Rust can't check. Each one is declared <code>unsafe extern "system"</code>, and handing it to Windows is <code>unsafe</code> too.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>Each callback has exactly the signature Windows expects for it, so its arguments arrive where Windows puts them.</li>
+    <li>An enumeration callback runs only inside the call that started it, on the same thread, before that call returns.</li>
+    <li>A win event hook is set out of context, so it runs on the thread that set it, inside that thread's <code>GetMessageW</code>. It does only quick work there, such as posting a message, and returns. It never takes the lock on des-k's lists, which may already be held further up that thread.</li>
+    <li>The low level keyboard hook runs on the keyboard thread, inside its <code>GetMessageW</code>, for every key anyone presses. Windows removes a hook that answers too slowly, without a word, so the hook does no slow work. A watch on the same thread counts keys through raw input too. Keys raw input saw that the hook never did mean Windows removed it, and des-k installs it again.</li>
+    <li>Raw keyboard input is off while one of des-k's own windows has focus. With it on, Windows skips the hook of the process that has focus, so Win+Tab over des-k's overview would open Task View.</li>
+    <li>A window procedure runs on the thread that created its window. The keyboard and touchpad threads each create a message only window, register its class with that procedure and a class name that lives for the whole run, and pump messages for it, so their timers and raw input arrive there. A window that reads raw input passes <code>WM_INPUT</code> on to <code>DefWindowProcW</code> too, which frees what Windows allocated for it.</li>
+    <li>The finder and the settings page each swap their text box's window procedure for one of their own with <code>SetWindowLongPtrW</code>, and keep the old one, which that call hands back, as a number. That number is turned back into a procedure only to pass messages on through <code>CallWindowProcW</code>. Each text box is des-k's own child window on the same thread, so its old procedure stays loaded for the whole run.</li>
+    <li>A window procedure can run inside a call des-k makes on the same thread, such as <code>RedrawWindow</code> asked to paint now. So the indicator keeps its state in a <code>RefCell</code> and borrows it only with <code>try_borrow</code>, never across such a call. A message that finds the state in use is skipped and logged.</li>
+    <li>The first run and the settings page borrow their state the same way. Neither holds that borrow across a settings write, since a write reloads the settings and the reload lays that window out again.</li>
+    <li>The tray menu borrows its state the same way, and never across a call that can send the menu a message, such as closing it or moving focus.</li>
+    <li>The overview takes its state out of its <code>RefCell</code> before it destroys its popups or its drag preview. Destroying a window sends it messages, and those read that state.</li>
+    <li>The indicator hears a window flash through the shell hook. Its window procedure only posts <code>WM_ATTENTION</code>, and the main loop, which owns des-k's lists, does the rest.</li>
+    <li>Every hook des-k sets is removed with <code>UnhookWinEvent</code> when nothing needs it any more. The hook that hears a window come to the front is needed for the whole run, so it goes when the process ends.</li>
+    <li>The console's Ctrl+C handler runs on a fresh thread that Windows starts for it. So it joins COM itself before it shows the hidden windows, and then it ends the process.</li>
+  </ul>
+</section>
+
+<section class="card" id="timers-and-messages">
+  <p class="kicker">Kind of call</p>
+  <h2>Timers and messages</h2>
+  <p>Examples: <code>SetTimer</code>, <code>KillTimer</code>, <code>PostMessageW</code>, <code>GetMessageW</code>, <code>DispatchMessageW</code>, <code>DefWindowProcW</code>, <code>FindWindowW</code>, <code>RegisterWindowMessageW</code>.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> a message carries two numbers, and for some messages Windows reads one of them as a pointer. A message or a timer also reaches code by its number alone, which Rust can't follow.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>The messages des-k posts carry plain values, such as a window handle or a key, never a pointer into des-k's memory. A posted message can wait in the queue, so it must never point at something that may be gone by then.</li>
+    <li>des-k never posts a message whose numbers Windows reads as a pointer, such as <code>WM_SETTINGCHANGE</code>, and Windows refuses to post one anyway. After a theme change, des-k posts <code>WM_SYSCOLORCHANGE</code> to each of its windows instead. It carries nothing, and each window handles the two alike.</li>
+    <li>The admin des-k may never hear the Settings app announce a new theme, since Windows keeps messages from normal programs away from it. So the main thread's one second timer reads the theme again too.</li>
+    <li>A message des-k sends, rather than posts, to its own text box can carry a pointer to a local value, such as where the selection starts. <code>SendMessageW</code> returns only once the box has handled it, so that value is still alive.</li>
+    <li>des-k asks another app's window for its icon with <code>SendMessageTimeoutW</code> and a short wait, so a hung app can't stall des-k. Windows writes the answer into a number des-k owns.</li>
+    <li>The backdrop asks explorer's desktop window to make the layer behind the icons the same way. That message carries only numbers, and des-k asks for no answer.</li>
+    <li>The backdrop thread gets posts only once it has made its message queue and published its id. Until then des-k skips the post, and the thread reads the waiting wish as it starts.</li>
+    <li>The update check and the install post their answer to the tray's window, never to the main thread alone: a message posted to a thread is lost while a menu is open, and the tray's menu can be open when the answer comes. The answer travels packed into the message's two numbers, so nothing points into memory.</li>
+    <li>The tray's window is a hidden top level window, since Windows sends <code>TaskbarCreated</code> only to top level windows, never to message only ones. It is a tool window, so des-k never lists or hides it. Its icon speaks version 4: the message carries the event in the low word of its second number and the icon's point in its first, and des-k reads both as numbers only.</li>
+    <li>Each message id des-k defines means one thing. The main loop matches messages by id alone, so two uses of one id would run the wrong code.</li>
+    <li><code>GetMessageW</code> fills a <code>MSG</code> that lives on the main thread's stack for the whole loop.</li>
+    <li>A thread timer has no window, so its <code>WM_TIMER</code> reaches the loop without one. des-k matches it by id to the timer it started, and kills it once its job is done. A window's own timers carry that window and go to its window procedure.</li>
+    <li>A message des-k doesn't handle goes to <code>DefWindowProcW</code> exactly as Windows gave it.</li>
+    <li>Text Windows only reads, such as a window class name, is a <code>w!</code> constant: a wide string that ends in a zero and lives for the whole run.</li>
+  </ul>
+</section>
+
+<section class="card" id="input">
+  <p class="kicker">Kind of call</p>
+  <h2>Keys des-k types and reads</h2>
+  <p>Examples: <code>SendInput</code>, <code>GetAsyncKeyState</code>, <code>GetKeyState</code>, <code>RegisterRawInputDevices</code>.</p>
+  <p><strong>Why des-k needs them:</strong> des-k types a few keys of its own. When it takes a shortcut with Win or Alt, it types a key no app uses, <code>0xE8</code>. Then letting go of Win opens no Start menu, and letting go of Alt opens no menu bar. It types the same key after a touchpad gesture, because Windows lets only the program behind the last input move focus. It also types the keys and combos a gesture names, and Right Ctrl in place of the Copilot key.</p>
+  <p>It also reads which modifiers are held, and asks Windows for raw key and touchpad input.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> <code>SendInput</code> reads a list of <code>INPUT</code> structs, and each one is a union of a keyboard, a mouse and a hardware form. Windows reads the form the struct's type names.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>des-k builds each <code>INPUT</code> whole, and its type always names the form it fills. The call gets the list's own length and the size of one <code>INPUT</code>.</li>
+    <li>Every key des-k types for itself carries a tag, <code>DES_K_INPUT_TAG</code>, in <code>dwExtraInfo</code>, and the keyboard hook passes tagged keys straight on. So des-k never takes its own keys for a shortcut and never loops. A combo a gesture names goes out untagged on purpose: the hook hears it, so a combo that is a des-k shortcut runs that shortcut.</li>
+    <li><code>GetAsyncKeyState</code> and <code>GetKeyState</code> take a key code and give back a number. Nothing is written.</li>
+    <li><code>RegisterRawInputDevices</code> gets a list of one entry, its length and the size of an entry. The window it names is the calling thread's own message only window.</li>
+  </ul>
+</section>
+
+<section class="card" id="com">
+  <p class="kicker">Kind of call</p>
+  <h2>COM objects through the windows crate</h2>
+  <p>Examples: <code>CoCreateInstance</code>, the taskbar list (<code>ITaskbarList</code>), UI Automation, the shell's dispatch object.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> a COM method is called through a table of pointers that the object itself supplies. Rust can't check that table.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>The <code>windows</code> crate builds each method's signature from Windows' own metadata, so the arguments match what Windows expects.</li>
+    <li>Each interface value holds a counted reference and releases it when dropped. An object lives exactly as long as des-k holds it, and is released once.</li>
+    <li>des-k makes a fresh shell object for every operation and keeps none. Explorer can restart, and an object from the old explorer would point at a process that is gone.</li>
+    <li>The main thread joins COM's multithreaded apartment on purpose. In a single threaded apartment, an outgoing call would handle window messages while it waits. That would run des-k's own windows in the middle of a switch, while it holds the lock on its lists.</li>
+    <li>The backdrop thread joins it too. It asks explorer for your background color, and its own windows must not run in the middle of that call.</li>
+    <li>The tray opens a file or a page through the desktop's own shell view, so it runs inside explorer. <code>ShellWindows</code> finds the desktop, its top level browser hands out the active view, and that view hands out only <code>IDispatch</code>: asking it for <code>IShellFolderViewDual</code> straight away fails with <code>E_NOINTERFACE</code>, so des-k asks the <code>IDispatch</code> for it. The view's <code>Application</code> is the shell dispatch whose <code>ShellExecute</code> opens the path. The <code>VARIANT</code> that names the desktop is filled as <code>VT_I4</code> holding <code>CSIDL_DESKTOP</code>, so the shell reads the form its type names.</li>
+  </ul>
+  <p>des-k's own windows answer UI Automation, which Narrator reads, with small providers des-k builds itself. They are the only COM objects des-k makes. The <code>windows</code> crate's <code>implement</code> builds their tables and counts their references. A list of numbers or objects des-k hands back is a <code>SAFEARRAY</code> made at the size it fills, and UI Automation frees it. Putting an object into one adds a reference of its own.</p>
+  <p>Cloaking a window leaves its taskbar button behind. So des-k removes the button with <code>DeleteTab</code>, and adds it back with <code>AddTab</code> when it shows the window again.</p>
+</section>
+
+<section class="card" id="undocumented-view">
+  <p class="kicker">Kind of call</p>
+  <h2>The shell's undocumented window view</h2>
+  <p>Windows' own virtual desktops hide a window by asking the shell to cloak it, through an interface called <code>IApplicationView</code>. Microsoft doesn't document it. des-k calls three of its methods by their place in the object's table of pointers, called a slot. They are <code>GetViewForHwnd</code> (slot 6 of the view collection), <code>GetThumbnailWindow</code> (slot 9 of a view) and <code>SetCloak</code> (slot 12 of a view).</p>
+  <p>Slots 0 to 2 are the ones every COM object has. The layout comes from Ciantic's AltTabAccessor (MIT license), and was checked on Windows 11 25H2.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> nothing describes this interface to Rust. des-k reads a function pointer out of the table, turns it into a function type it wrote itself, and calls it. If a Windows update moved the slots, the same call would run a different method.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>No slot is called before Windows confirms the interface's id. The shell is asked for the view collection's id, and each view for the view's id.</li>
+    <li>Only a refused id means a layout des-k doesn't know: <code>E_NOINTERFACE</code>, or <code>E_NOTIMPL</code>, which the shell gives for a service id it has never heard of. Any other failure, such as explorer still starting, is tried again later.</li>
+    <li>The view collection must be refused twice, at least a second apart, before des-k decides. A slow explorer is never taken for a new Windows.</li>
+    <li>Once the layout is known or unknown, it stays that way for the run. On an unknown layout no slot is ever called, and switching hides nothing. The shell object still builds without the collection, so a switch still moves focus, and the tray says why nothing hides.</li>
+    <li>Before every <code>SetCloak</code>, <code>GetThumbnailWindow</code> must give back the same window. If it doesn't, the slots have moved, and des-k refuses to call <code>SetCloak</code>. After three refusals with no cloak since start, the tray warns that hiding doesn't work.</li>
+    <li>Each pointer Windows hands back is wrapped at once in a value that releases it when dropped, so it is released exactly once.</li>
+    <li><code>SetCloak</code> gets cloak type 1, then 2 to cloak or 0 to show.</li>
+  </ul>
+  <p>Hiding a window cloaks it first, then removes its taskbar button. If the taskbar step fails, the window is already cloaked, so the caller must show it again or keep it in its lists.</p>
+</section>
+
+<section class="card" id="processes-and-tokens">
+  <p class="kicker">Kind of call</p>
+  <h2>Calls the update and the install make</h2>
+  <p>Examples: <code>SHGetKnownFolderPath</code>, <code>GetSystemDirectoryW</code>, <code>OpenProcessToken</code> and <code>GetTokenInformation</code>, <code>ConvertSidToStringSidW</code>, <code>CreateToolhelp32Snapshot</code> and <code>Process32NextW</code>, the BCrypt SHA-256 calls, and WinHTTP.</p>
+  <p><strong>Why <code>unsafe</code>:</strong> these calls hand des-k paths, handles, its own account and the bytes of a download, and the installed des-k runs a program as admin on what they say. Rust can't see where a path came from, who owns a handle, or how much Windows wrote.</p>
+  <p><strong>What keeps it sound:</strong></p>
+  <ul>
+    <li>Every path des-k runs or writes comes from Windows, never the environment. Program Files comes from <code>SHGetKnownFolderPath</code>, <code>schtasks.exe</code> from <code>GetSystemDirectoryW</code>, and des-k's account from its own token. Anything running as you can set a variable such as <code>%ProgramFiles%</code> or <code>%SystemRoot%</code> for the des-k it starts, so des-k reads none of them.</li>
+    <li>Memory Windows allocates is copied, then freed once with the call Windows names for it: the folder's path with <code>CoTaskMemFree</code>, the account's text with <code>LocalFree</code>. Nothing reads it after that.</li>
+    <li><code>GetSystemDirectoryW</code> fills a buffer des-k passes with its real length. An answer of 0, or one that doesn't fit, counts as a failure, and des-k reads only as many characters as Windows says it wrote.</li>
+    <li>The token is des-k's own, opened only to read. Its user is asked for twice: once for the size, then into a buffer of 8 byte numbers at least that big, so the <code>TOKEN_USER</code> at its start is aligned. The token is closed right after the second read, on every path. The account's id inside points into that same buffer, and becomes text while the buffer is alive. The update task gets that id, never your account's name, so no name is pasted into its XML.</li>
+    <li>The process list is a snapshot. Each entry passes its own size in <code>dwSize</code>, and its name is read only up to its first zero. The snapshot is closed once, after the walk. Only a process whose name matches is opened, to read its full path.</li>
+    <li>The hash uses Windows' built in SHA-256 handle, which is never opened or closed. The hash's own handle sits in a struct whose <code>Drop</code> destroys it, so it goes on every path, and the result fills a 32 byte array, exactly a SHA-256's size.</li>
+    <li>Each WinHTTP handle sits in a struct whose <code>Drop</code> closes it, so every path closes all three: the request first, then the connection, then the session. A header is read into a number of its exact size, or into a buffer sized from the length WinHTTP reports first, and des-k keeps only what it says it wrote. A download reads at most one chunk's buffer at a time, and stops as soon as its total passes the size allowed for that file.</li>
+  </ul>
+</section>
+
+<section class="card" id="rules-you-must-not-break">
+  <p class="kicker">Every change</p>
+  <h2>Rules you must not break</h2>
+  <p>These rules are what a well meant change breaks most easily. More of them land here as the rest of the code moves to this page.</p>
+  <ul>
+    <li><strong>Only show windows des-k hid itself.</strong> A cloaked window looks the same whether des-k hid it, it sits on another Windows desktop, or it is a sleeping Store app. des-k trusts its own lists, never the cloak alone.</li>
+    <li><strong>The cloak keeps its own list.</strong> Every window des-k cloaked and hasn't shown again is also in a short list inside the cloak code, apart from the workspace lists. That list is never held during a call, because a panic can happen while the workspace lists are locked, and the panic handler then shows every window from it. For the same reason, what the cloak code learned about the layout is kept in atomic values, never behind a lock.</li>
+    <li><strong>Raw table calls live in one file.</strong> Only <code>cloak.rs</code> calls a COM method by its slot.</li>
+    <li><strong>Hooks only post.</strong> The keyboard hook, the touchpad thread and every win event hook do no slow work and touch no list. They post a message, and the main thread changes windows. Whether des-k is paused is mirrored where the hook and the tray can read it without the lock. A touchpad gesture is posted as itself, never as its rule's place in the list, since a reload in between can reorder the rules.</li>
+    <li><strong>Act on a touchpad gesture only while Windows doesn't.</strong> des-k runs a gesture only while all thirteen of Windows' own three and four finger gesture values read off. A value that is on, missing or unreadable counts as on, or one swipe would do two things.</li>
+    <li><strong>Give Windows back exactly what it had.</strong> des-k saves your thirteen gesture values together or not at all, and writes back only those, as the numbers it read. A line in <code>touchpad.txt</code> that names any other value is skipped, since anything running as you can write that file.</li>
+    <li><strong>The lock on des-k's lists is not reentrant.</strong> A window message can arrive inside a call made while the lock is held. So code a message can reach, such as the settings page or the tray, never waits for the lock: it tries it and gives up, or reads a copy made without it.</li>
+    <li><strong>Hide from the bottom, show from the top.</strong> Every hidden list keeps its windows top first. Hiding the top window first would uncover the ones behind it for a moment.</li>
+    <li><strong>Save before hide.</strong> A window is written to <code>state.txt</code> before des-k cloaks it. If that save fails, des-k hides nothing, so a crash never leaves a hidden window nobody knows about.</li>
+    <li><strong>Never drop a window that may still be cloaked.</strong> When a show fails, the window stays in its list, so the next switch, a quit or a crash tries again. Only a window that reads as not cloaked leaves a list.</li>
+    <li><strong>Every exit path shows what des-k hid.</strong> Quit, <code>--quit</code>, Ctrl+C and a panic all show every hidden window. A panic can leave the lock poisoned, so the lock is taken back from a poisoned state rather than refused.</li>
+    <li><strong>A panic on any thread ends des-k.</strong> A des-k that lost its keyboard hook or its touchpad reader must not run on, so the panic handler shows every window and ends the process. Every exit path also writes the log's pending repeat count. Each one gives Windows its touchpad gestures back too, except at sign out or shutdown, since des-k starts again at sign in.</li>
+    <li><strong>Only three messages get in from normal programs.</strong> des-k runs as admin, and Windows keeps messages from normal programs away from it. des-k lets in only <code>WM_CLOSE</code> to the indicator, and the tray icon's message and <code>TaskbarCreated</code> to the tray. Never let in anything else, such as the shell hook's message: any program could then fake it into the admin des-k.</li>
+    <li><strong>Stop points live only in the drill build.</strong> A release build has no drill code and never reads <code>DESK_DRILL</code>, so no environment variable can make the shipped admin des-k stop itself.</li>
+    <li><strong>Hold the settings for one event.</strong> <code>settings::get()</code> gives the whole version in force. Hold it for one event or one paint, never in a struct or across a message pump. A longer hold keeps that copy alive and slows every later read on its thread.</li>
+    <li><strong>A reload swaps the whole version.</strong> It swaps without a lock, so the key hook never waits, and only the main thread stores a new version. To tell whether a reload happened, compare <code>version()</code>, never the address. A freed copy's address can come back for the next one.</li>
+    <li><strong>Read a screen's values through their functions.</strong> A screen's workspace count comes only from <code>count_for</code>, and a workspace's name, picture and slideshow interval only from <code>ws_name</code>, <code>wallpaper_for</code> and <code>interval_for</code>. These own the fallback from a screen's own value to every screen's value. Never read <code>shared_count</code> as a screen's count.</li>
+    <li><strong>A bad setting resets only itself.</strong> A bad value resets just that key, with one log line, never the whole file. A file that isn't TOML falls back to the defaults at start, but keeps the settings in effect on a live reload. So a file you are halfway through typing never remaps every shortcut, and des-k always starts.</li>
+    <li><strong>A setting never names a program or a path.</strong> Anything running as you can rewrite <code>settings.toml</code>. So an app key is only ever compared, never opened or run, and a picture is always a plain name inside the wallpapers folder. A warn line never repeats a value with a path in it, since a path can name your user folder.</li>
+    <li><strong>A UI Automation provider holds only a copy.</strong> UI Automation calls des-k's providers whenever their window's thread handles messages, even inside a message sent while the lock on des-k's lists is held. So a provider keeps plain data copied from what its window painted. It never borrows the window's state, takes the lock, writes settings or sends a message. It reads its tree with <code>try_lock</code>, so a call that comes while the window changes it gets "not available" instead of waiting.</li>
+    <li><strong>Nothing hides while paused.</strong> Every cloak in <code>ws</code> goes through one permit that only an unpaused state gives out. A test fails when a new path cloaks without it.</li>
+    <li><strong><code>ws</code> calls Windows only through <code>ws/win.rs</code>.</strong> The rest of <code>ws</code> decides, and only that file has <code>unsafe</code>. A test fails when another file in <code>ws</code> does.</li>
+    <li><strong>The desktop pictures live on their own thread.</strong> The pictures behind your desktop icons are child windows inside explorer's desktop layer. A child of explorer's window shares input with explorer's thread, so a hung explorer can stall the thread that owns them. That is the backdrop thread, never the main one: main only stores a wish and posts it, and never waits. The backdrop thread never takes the lock on des-k's lists. des-k never writes your Windows wallpaper either. Hiding these windows shows it, so a quit or a crash needs no cleanup.</li>
+    <li><strong>The overview reads your wallpaper on a thread of its own.</strong> Explorer can hang or restart, so the overview only asks what is already read and checks back. That thread never holds the lock on what it read during a call to explorer, so the overview never waits long for it.</li>
+    <li><strong>Never wait on a window that stopped answering.</strong> Moving or showing such a window waits with no time limit, while des-k holds its lock. So des-k checks first and leaves that window as it is.</li>
+    <li><strong>A hidden window crosses screens while still cloaked.</strong> It moves first and shows after. The other way round, it would flash on its old screen.</li>
+    <li><strong>A log line names a window by its exe, never its title.</strong> A title can be an email subject or a document name. A screen name you typed, a workspace name and a picture's file name never reach a log line either, so a log is safe to share. The popup for a flashing window names the app, never the title, since a title often carries the message itself.</li>
+    <li><strong>The settings page's text box shows only while you type in it.</strong> The page's one child window is a Windows text box that the popup words and the name boxes share. It moves to whichever of them has focus and hides the rest of the time, while the page paints their text itself. So a menu or the color picker the page draws is never covered by it. des-k asks for no Common Controls 6, so the box has no hint of its own while empty, and des-k paints that hint itself.</li>
+    <li><strong>Network only inside an update check you clicked.</strong> No timer, no start up check and no setting turns one on. The check runs on its own thread, touches no list, and only three version numbers or a failure code leave it. The page it opens is a github.com address des-k builds from those numbers, never text from the answer, and it opens through explorer. The check itself downloads and runs nothing.</li>
+    <li><strong>An install runs only what the publisher signed.</strong> Only the installed des-k running as admin installs. It downloads only that release's checksum file, its signature and its setup, from addresses built from the version numbers, over HTTPS only. The checksum file's minisign signature must check out against a public key built into des-k, for exactly that version, and the setup's SHA-256 must match its line, or des-k refuses and runs nothing. A refused release stays refused until des-k starts again. Its balloon has no click, and the tray never opens its page, since whoever made a release that fails the proof controls that page. The update folder sits in Program Files, so only an admin can write there, and a link in its place is refused, never followed.</li>
+    <li><strong>The setup runs from its own task.</strong> The installed des-k runs inside its logon task's job, and that job lets no child break away, so anything des-k starts itself ends when that task ends. So des-k registers a one shot task that runs the setup, then starts des-k's task again on every path. That task has no time limit, since a limit would end the second step too and leave des-k down. Task Scheduler takes its XML only as plain ASCII, so anything past ASCII becomes a character reference.</li>
+    <li><strong>Never open the setup to see whether it runs.</strong> An open that lands just as Task Scheduler starts the setup fails that start with a sharing violation. des-k looks for a process whose image is exactly that file instead.</li>
+    <li><strong>Telling whether this is the installed copy logs nothing.</strong> The log calls <code>installed()</code> while it builds its first line, the one that says which copy started. A log line from inside it would land above that line.</li>
+    <li><strong>Open files through explorer.</strong> Every file, folder or page des-k opens for you, such as your log, <code>settings.toml</code>, a release page or a Windows settings page, goes through explorer, so the editor or the browser runs as you. des-k never opens them itself: an admin des-k would follow file associations that anything running as you can rewrite.</li>
+    <li><strong>An explorer restart only raises a flag.</strong> A new taskbar may list hidden windows again, so the tray adds its icon back and asks for every window to be hidden again. The main thread's one second timer does that hiding, never the tray's message itself.</li>
+    <li><strong>Trust nothing in the data folder.</strong> des-k runs as admin, and anything running as you can write in <code>%LOCALAPPDATA%\des-k</code>. So nothing there may name a program to run, and des-k never writes through a link: a linked folder is replaced, and every file is made fresh.</li>
+  </ul>
+</section>
