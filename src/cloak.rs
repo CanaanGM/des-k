@@ -1,13 +1,9 @@
-// Cloak/uncloak any top-level window through the shell's undocumented IApplicationView.
-// Layout from Ciantic's AltTabAccessor (MIT), verified on 25H2 by spikes/cloak. No slot is
-// called before Windows confirms the interface's id; on a layout it does not, hiding is off
-// for the run (spec 0030).
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 use windows::{
     Win32::{
-        Foundation::{E_NOINTERFACE, E_NOTIMPL, HWND},
+        Foundation::{E_NOINTERFACE, E_NOTIMPL, E_UNEXPECTED, HWND},
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance, IServiceProvider},
             SystemInformation::GetTickCount,
@@ -20,102 +16,90 @@ use windows::{
     core::{Error, GUID, HRESULT, IUnknown, Interface, Result},
 };
 
-// Every window des-k cloaked and has not shown again, kept apart from ws's state and never
-// held across a call: the panic hook reads it when a panic left ws's lock held.
-static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static CLOAKED_BY_US: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-/// Record a window cloaked by an earlier des-k (a restart adopts it).
-pub fn adopt(hwnd: HWND) {
-    mark(hwnd, true);
+pub fn adopt_cloaked(window: HWND) {
+    remember_cloak(window, true);
 }
 
-/// The windows des-k cloaked, for the panic hook only.
-pub fn ours() -> Vec<isize> {
-    OURS.try_lock().map(|v| v.clone()).unwrap_or_default()
+pub fn cloaked_by_us() -> Vec<isize> {
+    CLOAKED_BY_US.try_lock().map(|windows| windows.clone()).unwrap_or_default()
 }
 
-fn mark(hwnd: HWND, cloaked: bool) {
-    let mut v = OURS.lock().unwrap_or_else(|e| e.into_inner());
-    // Closed windows drop out here, so a reused handle is never shown by mistake.
-    v.retain(|&h| h != hwnd.0 as isize && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
+fn remember_cloak(window: HWND, cloaked: bool) {
+    let mut windows = CLOAKED_BY_US.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    windows.retain(|&listed| listed != window.0 as isize && still_open(listed));
     if cloaked {
-        v.push(hwnd.0 as isize);
+        windows.push(window.0 as isize);
     }
 }
 
-// Calls that passed the layout check, and refusals for a mismatch, since des-k started.
-static CLOAKS: AtomicU32 = AtomicU32::new(0);
-static MISMATCHES: AtomicU32 = AtomicU32::new(0);
-
-/// Why hiding is off, if it is: the tray picks its warning by it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Cause {
-    /// Windows answered no to an interface id: a layout des-k does not know (spec 0030 AC-7).
-    Unknown(Check, HRESULT),
-    /// The id matched, but GetThumbnailWindow refused three times and SetCloak never ran (AC-8).
-    Refused,
+fn still_open(raw_window: isize) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { IsWindow(Some(HWND(raw_window as *mut _))) }.as_bool()
 }
 
-/// Which id Windows refused.
+static SET_CLOAK_CALLS: AtomicU32 = AtomicU32::new(0);
+static LAYOUT_MISMATCHES: AtomicU32 = AtomicU32::new(0);
+const MISMATCHES_THAT_MEAN_SET_CLOAK_IS_REFUSED: u32 = 3;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Check {
-    Collection,
+pub enum HidingOff {
+    UnknownLayout(RefusedId, HRESULT),
+    LayoutCheckKeepsFailing,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RefusedId {
+    ViewCollection,
     View,
 }
 
-/// Why hiding is off, or None while it works: an id Windows refused, or several refusals and
-/// not one SetCloak since start (one odd window is not that). Lock free, read by the tray.
-pub fn cause() -> Option<Cause> {
-    match LAYOUT.get() {
-        UNKNOWN_COLLECTION => Some(Cause::Unknown(Check::Collection, LAYOUT.why())),
-        UNKNOWN_VIEW => Some(Cause::Unknown(Check::View, LAYOUT.why())),
-        _ if CLOAKS.load(Ordering::Relaxed) == 0 && MISMATCHES.load(Ordering::Relaxed) >= 3 => Some(Cause::Refused),
+pub fn why_hiding_is_off() -> Option<HidingOff> {
+    let never_cloaked = SET_CLOAK_CALLS.load(Ordering::Relaxed) == 0;
+    let mismatches = LAYOUT_MISMATCHES.load(Ordering::Relaxed);
+    match LAYOUT.state() {
+        UNKNOWN_COLLECTION => Some(HidingOff::UnknownLayout(RefusedId::ViewCollection, LAYOUT.refusal())),
+        UNKNOWN_VIEW => Some(HidingOff::UnknownLayout(RefusedId::View, LAYOUT.refusal())),
+        _ if never_cloaked && mismatches >= MISMATCHES_THAT_MEAN_SET_CLOAK_IS_REFUSED => Some(HidingOff::LayoutCheckKeepsFailing),
         _ => None,
     }
 }
 
-/// Whether Windows refused an interface id this run: then no slot is called and hiding is off
-/// until des-k restarts (spec 0030 AC-4). Every path that hides or shows checks it first.
-pub fn unknown() -> bool {
-    matches!(LAYOUT.get(), UNKNOWN_COLLECTION | UNKNOWN_VIEW)
+pub fn layout_unknown() -> bool {
+    matches!(LAYOUT.state(), UNKNOWN_COLLECTION | UNKNOWN_VIEW)
 }
 
-/// At start, before `ws::restore::load` (AC-3): checks the view id on the first of `windows` the shell
-/// has a view for. Never waits: with explorer not up, or no view yet, the first hide decides.
 pub fn check_at_start(windows: &[HWND]) {
     let shell = match Shell::new() {
         Ok(shell) => shell,
-        Err(e) => return info!("cloak: shell not ready ({e}), the first hide checks the layout"),
+        Err(error) => return info!("cloak: shell not ready ({error}), the first hide checks the layout"),
     };
-    if unknown() || LAYOUT.get() == KNOWN {
+    if layout_unknown() || LAYOUT.state() == KNOWN {
         return;
     }
-    if !windows.iter().any(|&h| shell.view(h).is_ok() || unknown()) {
+    if !windows.iter().any(|&window| shell.application_view(window).is_ok() || layout_unknown()) {
         info!("cloak: no window to check the layout on yet, the first hide checks it");
     }
 }
 
-/// A debug build's `--pretend-unknown-windows` (AC-14): this run treats the layout as unknown.
 #[cfg(debug_assertions)]
-pub fn pretend_unknown() {
-    became(UNKNOWN_VIEW, E_NOINTERFACE);
+pub fn pretend_layout_unknown() {
+    settle_layout_and_log(UNKNOWN_VIEW, E_NOINTERFACE);
 }
 
-/// What an answer to an id means (AC-11, AC-12): only a refused id is a layout des-k does not
-/// know. `E_NOTIMPL` is QueryService's answer for a service id it has never heard of (spec 0030
-/// build step 1); anything else, such as explorer still starting, is worth another try.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Answer {
+enum IdAnswer {
     Known,
     Unknown,
     TryAgain,
 }
 
-fn classify(hr: HRESULT) -> Answer {
-    match hr {
-        _ if hr.is_ok() => Answer::Known,
-        E_NOINTERFACE | E_NOTIMPL => Answer::Unknown,
-        _ => Answer::TryAgain,
+fn what_id_answer_means(answer: HRESULT) -> IdAnswer {
+    match answer {
+        _ if answer.is_ok() => IdAnswer::Known,
+        E_NOINTERFACE | E_NOTIMPL => IdAnswer::Unknown,
+        _ => IdAnswer::TryAgain,
     }
 }
 
@@ -124,182 +108,224 @@ const KNOWN: u8 = 1;
 const UNKNOWN_COLLECTION: u8 = 2;
 const UNKNOWN_VIEW: u8 = 3;
 
-/// The layout as this run found it, in atomics so nothing on the panic path takes a lock.
-/// It leaves `UNCHECKED` once and never moves again (AC-4).
+const NO_COLLECTION_REFUSAL_YET: u32 = 0;
+const MS_BETWEEN_COLLECTION_REFUSALS: u32 = 1000;
+
 struct Layout {
-    now: AtomicU8,
-    /// The answer that made it unknown, stored before `now`.
-    why: AtomicI32,
-    /// Tick count of the collection's first refusal, 0 for none (AC-2).
-    first_refusal: AtomicU32,
+    state: AtomicU8,
+    refusal: AtomicI32,
+    first_collection_refusal_tick: AtomicU32,
 }
 
 impl Layout {
     const fn new() -> Self {
-        Self { now: AtomicU8::new(UNCHECKED), why: AtomicI32::new(0), first_refusal: AtomicU32::new(0) }
+        Self {
+            state: AtomicU8::new(UNCHECKED),
+            refusal: AtomicI32::new(0),
+            first_collection_refusal_tick: AtomicU32::new(NO_COLLECTION_REFUSAL_YET),
+        }
     }
 
-    fn get(&self) -> u8 {
-        self.now.load(Ordering::Acquire)
+    fn state(&self) -> u8 {
+        self.state.load(Ordering::Acquire)
     }
 
-    fn why(&self) -> HRESULT {
-        HRESULT(self.why.load(Ordering::Acquire))
+    fn refusal(&self) -> HRESULT {
+        HRESULT(self.refusal.load(Ordering::Acquire))
     }
 
-    /// Moves to `to` if nothing was decided yet; whether it moved.
-    fn settle(&self, to: u8, hr: HRESULT) -> bool {
-        if self.get() != UNCHECKED {
+    fn settle_once(&self, to: u8, answer: HRESULT) -> bool {
+        if self.state() != UNCHECKED {
             return false;
         }
         if to != KNOWN {
-            self.why.store(hr.0, Ordering::Release);
+            self.refusal.store(answer.0, Ordering::Release);
         }
-        self.now.compare_exchange(UNCHECKED, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        self.state.compare_exchange(UNCHECKED, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    /// The collection's id was refused at tick `now`: unknown only when it was refused before,
-    /// 1 s or more ago, so an explorer still starting is never mistaken for a new Windows.
-    fn collection_refused(&self, hr: HRESULT, now: u32) -> bool {
-        let first = self.first_refusal.load(Ordering::Relaxed);
-        if first == 0 {
-            self.first_refusal.store(now.max(1), Ordering::Relaxed);
+    fn collection_refused_at(&self, answer: HRESULT, tick: u32) -> bool {
+        let first = self.first_collection_refusal_tick.load(Ordering::Relaxed);
+        if first == NO_COLLECTION_REFUSAL_YET {
+            self.first_collection_refusal_tick.store(tick.max(1), Ordering::Relaxed);
             return false;
         }
-        now.wrapping_sub(first) >= 1000 && self.settle(UNKNOWN_COLLECTION, hr)
+        tick.wrapping_sub(first) >= MS_BETWEEN_COLLECTION_REFUSALS && self.settle_once(UNKNOWN_COLLECTION, answer)
     }
 
-    fn collection_known(&self) {
-        self.first_refusal.store(0, Ordering::Relaxed);
+    fn collection_answered(&self) {
+        self.first_collection_refusal_tick.store(NO_COLLECTION_REFUSAL_YET, Ordering::Relaxed);
     }
 }
 
 static LAYOUT: Layout = Layout::new();
 
-/// Settles the run's layout and says so once (AC-9).
-fn became(to: u8, hr: HRESULT) -> bool {
-    let moved = LAYOUT.settle(to, hr);
-    if moved {
+fn settle_layout_and_log(to: u8, answer: HRESULT) -> bool {
+    let settled = LAYOUT.settle_once(to, answer);
+    if settled {
         log_layout();
     }
-    moved
+    settled
 }
 
 fn log_layout() {
     let build = crate::log::windows_build();
-    match cause() {
-        Some(Cause::Unknown(check, hr)) => {
-            let what = if check == Check::View { "view" } else { "view collection" };
-            error!("cloak: {build} refused the {what} id ({:#010X}): des-k does not know this Windows, switching hides nothing until des-k is updated", hr.0 as u32);
+    match why_hiding_is_off() {
+        Some(HidingOff::UnknownLayout(refused, answer)) => {
+            let what = if refused == RefusedId::View { "view" } else { "view collection" };
+            error!("cloak: {build} refused the {what} id ({:#010X}): des-k does not know this Windows, switching hides nothing until des-k is updated", answer.0 as u32);
         }
         _ => info!("cloak: {build} confirmed the view id, hiding is on"),
     }
 }
 
-/// `hide`'s answer on an unknown layout: no slot was called.
-fn unknown_layout() -> Error {
+fn unknown_layout_error() -> Error {
     Error::new(E_NOINTERFACE, "unknown Windows layout")
+}
+
+fn ticks_now() -> u32 {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    unsafe { GetTickCount() }
 }
 
 const CLSID_IMMERSIVE_SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
 const IID_VIEW_COLLECTION: GUID = GUID::from_u128(0x1841C6D7_4F9D_42C0_AF41_8747538F10E5);
 const IID_APPLICATION_VIEW: GUID = GUID::from_u128(0x372E1D3B_38D3_42E4_A15B_8AB2B178F513);
 
-// vtable slots (IUnknown = 0..2)
-const COLL_GET_VIEW_FOR_HWND: usize = 6;
-const VIEW_GET_THUMBNAIL_WINDOW: usize = 9;
-const VIEW_SET_CLOAK: usize = 12;
+const SLOT_COLLECTION_GET_VIEW_FOR_HWND: usize = 6;
+const SLOT_VIEW_GET_THUMBNAIL_WINDOW: usize = 9;
+const SLOT_VIEW_SET_CLOAK: usize = 12;
 
-unsafe fn slot(obj: *mut c_void, i: usize) -> *const c_void {
-    unsafe { *(*(obj as *const *const *const c_void)).add(i) }
+const CLOAK_TYPE_DEFAULT: u32 = 1;
+const CLOAK_ON: i32 = 2;
+const CLOAK_OFF: i32 = 0;
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+unsafe fn vtable_slot(object: *mut c_void, index: usize) -> *const c_void {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    unsafe { *(*(object as *const *const *const c_void)).add(index) }
 }
 
-/// One per operation: explorer can restart, so don't keep it around. The view collection is
-/// None on an unknown layout: the Shell still builds, so a switch still switches (AC-5).
-pub struct Shell(Option<IUnknown>, ITaskbarList);
+fn view_for_window(collection: &IUnknown, window: HWND) -> Result<IUnknown> {
+    let mut view = std::ptr::null_mut();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    unsafe {
+        let get_view_for_hwnd: extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtable_slot(collection.as_raw(), SLOT_COLLECTION_GET_VIEW_FOR_HWND));
+        get_view_for_hwnd(collection.as_raw(), window, &mut view).ok()?;
+        Ok(IUnknown::from_raw(view))
+    }
+}
+
+fn thumbnail_window_is(view: &IUnknown, window: HWND) -> bool {
+    let mut thumbnail_window = HWND::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    let answer = unsafe {
+        let get_thumbnail_window: extern "system" fn(*mut c_void, *mut HWND) -> HRESULT =
+            std::mem::transmute(vtable_slot(view.as_raw(), SLOT_VIEW_GET_THUMBNAIL_WINDOW));
+        get_thumbnail_window(view.as_raw(), &mut thumbnail_window)
+    };
+    answer.is_ok() && thumbnail_window == window
+}
+
+fn call_set_cloak(view: &IUnknown, cloak: i32) -> Result<()> {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    unsafe {
+        let set_cloak: extern "system" fn(*mut c_void, u32, i32) -> HRESULT =
+            std::mem::transmute(vtable_slot(view.as_raw(), SLOT_VIEW_SET_CLOAK));
+        set_cloak(view.as_raw(), CLOAK_TYPE_DEFAULT, cloak).ok()
+    }
+}
+
+pub struct Shell {
+    view_collection: Option<IUnknown>,
+    taskbar: ITaskbarList,
+}
 
 impl Shell {
     pub fn new() -> Result<Self> {
-        let sp: IServiceProvider = unsafe { CoCreateInstance(&CLSID_IMMERSIVE_SHELL, None, CLSCTX_ALL)? };
-        let coll = if unknown() { None } else { collection(&sp)? };
+        // why unsafe: https://canaangm.github.io/des-k/code.html#com
+        let service_provider: IServiceProvider = unsafe { CoCreateInstance(&CLSID_IMMERSIVE_SHELL, None, CLSCTX_ALL)? };
+        let view_collection = if layout_unknown() { None } else { open_view_collection(&service_provider)? };
+        // why unsafe: https://canaangm.github.io/des-k/code.html#com
         let taskbar: ITaskbarList = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_ALL)? };
+        // why unsafe: https://canaangm.github.io/des-k/code.html#com
         unsafe { taskbar.HrInit()? };
-        Ok(Self(coll, taskbar))
+        Ok(Self { view_collection, taskbar })
     }
 
-    /// Cloaking leaves the taskbar button behind, so remove/re-add it too. An error from the
-    /// taskbar step means the cloak itself DID change: callers must undo it or track the window.
-    pub fn hide(&self, hwnd: HWND, hide: bool) -> Result<()> {
-        self.set_cloak(hwnd, hide)?;
-        mark(hwnd, hide);
+    pub fn cloak(&self, window: HWND) -> Result<()> {
+        self.set_cloak_and_taskbar_button(window, true)
+    }
+
+    pub fn uncloak(&self, window: HWND) -> Result<()> {
+        self.set_cloak_and_taskbar_button(window, false)
+    }
+
+    fn set_cloak_and_taskbar_button(&self, window: HWND, cloak: bool) -> Result<()> {
+        self.set_cloak(window, cloak)?;
+        remember_cloak(window, cloak);
+        self.update_taskbar_button(window, cloak)
+    }
+
+    fn update_taskbar_button(&self, window: HWND, cloaked: bool) -> Result<()> {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#com
         unsafe {
-            if hide { self.1.DeleteTab(hwnd) } else { self.1.AddTab(hwnd) }
+            if cloaked { self.taskbar.DeleteTab(window) } else { self.taskbar.AddTab(window) }
         }
     }
 
-    fn set_cloak(&self, hwnd: HWND, cloak: bool) -> Result<()> {
-        let view = self.view(hwnd)?;
-        let view = view.as_raw();
-        unsafe {
-            // Refuse to call SetCloak if a Windows update shifted the vtable (AC-13).
-            let mut thumb = HWND::default();
-            let get_thumb: extern "system" fn(*mut c_void, *mut HWND) -> HRESULT =
-                std::mem::transmute(slot(view, VIEW_GET_THUMBNAIL_WINDOW));
-            let hr = get_thumb(view, &mut thumb);
-            if hr.is_err() || thumb != hwnd {
-                MISMATCHES.fetch_add(1, Ordering::Relaxed);
-                return Err(Error::new(HRESULT(0x8000FFFFu32 as i32), "IApplicationView layout mismatch"));
-            }
-            CLOAKS.fetch_add(1, Ordering::Relaxed);
-            let set: extern "system" fn(*mut c_void, u32, i32) -> HRESULT = std::mem::transmute(slot(view, VIEW_SET_CLOAK));
-            set(view, 1, if cloak { 2 } else { 0 }).ok()
+    fn set_cloak(&self, window: HWND, cloak: bool) -> Result<()> {
+        let view = self.application_view(window)?;
+        if !thumbnail_window_is(&view, window) {
+            LAYOUT_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::new(E_UNEXPECTED, "IApplicationView layout mismatch"));
         }
+        SET_CLOAK_CALLS.fetch_add(1, Ordering::Relaxed);
+        call_set_cloak(&view, if cloak { CLOAK_ON } else { CLOAK_OFF })
     }
 
-    /// `hwnd`'s view, as the pointer Windows returned for the IApplicationView id (AC-1). Before
-    /// any view matched, a refusal means a layout des-k does not know; after, one odd window,
-    /// counted like a GetThumbnailWindow refusal.
-    fn view(&self, hwnd: HWND) -> Result<IUnknown> {
-        let Some(coll) = self.0.as_ref().filter(|_| !unknown()) else { return Err(unknown_layout()) };
-        let mut raw = std::ptr::null_mut();
-        let view = unsafe {
-            let get_view: extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT =
-                std::mem::transmute(slot(coll.as_raw(), COLL_GET_VIEW_FOR_HWND));
-            get_view(coll.as_raw(), hwnd, &mut raw).ok()?;
-            IUnknown::from_raw(raw) // released when dropped
+    fn application_view(&self, window: HWND) -> Result<IUnknown> {
+        let Some(collection) = self.view_collection.as_ref().filter(|_| !layout_unknown()) else {
+            return Err(unknown_layout_error());
         };
-        let mut app = std::ptr::null_mut();
-        let hr = unsafe { view.query(&IID_APPLICATION_VIEW, &mut app) };
-        match classify(hr) {
-            Answer::Known if !app.is_null() => {
-                became(KNOWN, hr);
-                Ok(unsafe { IUnknown::from_raw(app) })
+        let view = view_for_window(collection, window)?;
+        let mut application_view = std::ptr::null_mut();
+        // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+        let answer = unsafe { view.query(&IID_APPLICATION_VIEW, &mut application_view) };
+        match what_id_answer_means(answer) {
+            IdAnswer::Known if !application_view.is_null() => {
+                settle_layout_and_log(KNOWN, answer);
+                // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+                Ok(unsafe { IUnknown::from_raw(application_view) })
             }
-            Answer::Unknown if became(UNKNOWN_VIEW, hr) || unknown() => Err(unknown_layout()),
-            Answer::Unknown => {
-                MISMATCHES.fetch_add(1, Ordering::Relaxed);
-                Err(Error::new(hr, "this window's view refused the IApplicationView id"))
+            IdAnswer::Unknown if settle_layout_and_log(UNKNOWN_VIEW, answer) || layout_unknown() => Err(unknown_layout_error()),
+            IdAnswer::Unknown => {
+                LAYOUT_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                Err(Error::new(answer, "this window's view refused the IApplicationView id"))
             }
-            _ => Err(hr.into()),
+            _ => Err(answer.into()),
         }
     }
 }
 
-/// The view collection, None once its id is refused for good (AC-2). A first refusal fails like
-/// explorer not being up, so callers try again as they always do.
-fn collection(sp: &IServiceProvider) -> Result<Option<IUnknown>> {
-    let mut raw = std::ptr::null_mut();
-    let hr = unsafe { (sp.vtable().QueryService)(sp.as_raw(), &IID_VIEW_COLLECTION, &IID_VIEW_COLLECTION, &mut raw) };
-    match classify(hr) {
-        Answer::Known if !raw.is_null() => {
-            LAYOUT.collection_known();
-            Ok(Some(unsafe { IUnknown::from_raw(raw) }))
+fn open_view_collection(service_provider: &IServiceProvider) -> Result<Option<IUnknown>> {
+    let mut collection = std::ptr::null_mut();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    let answer = unsafe {
+        (service_provider.vtable().QueryService)(service_provider.as_raw(), &IID_VIEW_COLLECTION, &IID_VIEW_COLLECTION, &mut collection)
+    };
+    match what_id_answer_means(answer) {
+        IdAnswer::Known if !collection.is_null() => {
+            LAYOUT.collection_answered();
+            // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+            Ok(Some(unsafe { IUnknown::from_raw(collection) }))
         }
-        Answer::Unknown if LAYOUT.collection_refused(hr, unsafe { GetTickCount() }) => {
+        IdAnswer::Unknown if LAYOUT.collection_refused_at(answer, ticks_now()) => {
             log_layout();
             Ok(None)
         }
-        _ => Err(Error::from(hr)),
+        _ => Err(Error::from(answer)),
     }
 }
 
@@ -307,65 +333,57 @@ fn collection(sp: &IServiceProvider) -> Result<Option<IUnknown>> {
 mod tests {
     use super::*;
 
-    // Codes Windows gave in spec 0030's spike (25H2, 2026-11-24).
     const NO_VIEW_YET: HRESULT = HRESULT(0x8002802Bu32 as i32);
-    const CLASS_NOT_REGISTERED: HRESULT = HRESULT(0x80040154u32 as i32); // explorer down
+    const CLASS_NOT_REGISTERED_WHILE_EXPLORER_IS_DOWN: HRESULT = HRESULT(0x80040154u32 as i32);
 
     #[test]
-    fn only_a_refused_id_means_a_layout_des_k_does_not_know() {
-        assert_eq!(classify(HRESULT(0)), Answer::Known);
-        assert_eq!(classify(E_NOINTERFACE), Answer::Unknown, "a known service asked for an id it lacks");
-        assert_eq!(classify(E_NOTIMPL), Answer::Unknown, "QueryService for a service id it never heard of");
-        // A passing failure must never turn hiding off for the whole run (AC-11).
-        for hr in [NO_VIEW_YET, CLASS_NOT_REGISTERED, HRESULT(0x80004005u32 as i32), HRESULT(0x800706BAu32 as i32)] {
-            assert_eq!(classify(hr), Answer::TryAgain, "{:#010X}", hr.0 as u32);
+    fn only_a_refused_id_turns_hiding_off_so_a_passing_failure_never_does() {
+        assert_eq!(what_id_answer_means(HRESULT(0)), IdAnswer::Known);
+        assert_eq!(what_id_answer_means(E_NOINTERFACE), IdAnswer::Unknown, "a known service asked for an id it lacks");
+        assert_eq!(what_id_answer_means(E_NOTIMPL), IdAnswer::Unknown, "QueryService for a service id it never heard of");
+        let passing_failures = [NO_VIEW_YET, CLASS_NOT_REGISTERED_WHILE_EXPLORER_IS_DOWN, HRESULT(0x80004005u32 as i32), HRESULT(0x800706BAu32 as i32)];
+        for answer in passing_failures {
+            assert_eq!(what_id_answer_means(answer), IdAnswer::TryAgain, "{:#010X}", answer.0 as u32);
         }
     }
 
     #[test]
-    fn the_layout_is_decided_once() {
-        // Known stays known: a later refusal is one odd window, never a new Windows (AC-4).
-        let l = Layout::new();
-        assert!(l.settle(KNOWN, HRESULT(0)));
-        assert!(!l.settle(UNKNOWN_VIEW, E_NOINTERFACE));
-        assert!(!l.collection_refused(E_NOTIMPL, 1000) && !l.collection_refused(E_NOTIMPL, 5000));
-        assert_eq!(l.get(), KNOWN);
-        // Unknown stays unknown, with the answer that made it so.
-        let l = Layout::new();
-        assert!(l.settle(UNKNOWN_VIEW, E_NOINTERFACE));
-        assert!(!l.settle(KNOWN, HRESULT(0)));
-        assert!(!l.settle(UNKNOWN_COLLECTION, E_NOTIMPL));
-        assert_eq!((l.get(), l.why()), (UNKNOWN_VIEW, E_NOINTERFACE));
+    fn the_layout_is_decided_once_so_one_odd_window_never_turns_hiding_off() {
+        let known = Layout::new();
+        assert!(known.settle_once(KNOWN, HRESULT(0)));
+        assert!(!known.settle_once(UNKNOWN_VIEW, E_NOINTERFACE));
+        assert!(!known.collection_refused_at(E_NOTIMPL, 1000) && !known.collection_refused_at(E_NOTIMPL, 5000));
+        assert_eq!(known.state(), KNOWN);
+        let unknown = Layout::new();
+        assert!(unknown.settle_once(UNKNOWN_VIEW, E_NOINTERFACE));
+        assert!(!unknown.settle_once(KNOWN, HRESULT(0)));
+        assert!(!unknown.settle_once(UNKNOWN_COLLECTION, E_NOTIMPL));
+        assert_eq!((unknown.state(), unknown.refusal()), (UNKNOWN_VIEW, E_NOINTERFACE));
     }
 
     #[test]
-    fn the_collection_must_be_refused_twice_a_second_apart() {
-        // Explorer still starting may refuse once; a slow one must not look like a new Windows (AC-2).
-        let l = Layout::new();
-        assert!(!l.collection_refused(E_NOTIMPL, 10_000));
-        assert!(!l.collection_refused(E_NOTIMPL, 10_999));
-        assert_eq!(l.get(), UNCHECKED);
-        assert!(l.collection_refused(E_NOTIMPL, 11_000));
-        assert_eq!((l.get(), l.why()), (UNKNOWN_COLLECTION, E_NOTIMPL));
-        // A success in between starts the count again.
-        let l = Layout::new();
-        assert!(!l.collection_refused(E_NOTIMPL, 10_000));
-        l.collection_known();
-        assert!(!l.collection_refused(E_NOTIMPL, 12_000));
-        assert_eq!(l.get(), UNCHECKED);
-        // The tick count wraps every 49.7 days.
-        let l = Layout::new();
-        assert!(!l.collection_refused(E_NOTIMPL, u32::MAX - 500));
-        assert!(l.collection_refused(E_NOTIMPL, 600));
+    fn the_collection_must_be_refused_twice_a_second_apart_so_a_slow_explorer_is_not_a_new_windows() {
+        let refused_twice = Layout::new();
+        assert!(!refused_twice.collection_refused_at(E_NOTIMPL, 10_000));
+        assert!(!refused_twice.collection_refused_at(E_NOTIMPL, 10_999));
+        assert_eq!(refused_twice.state(), UNCHECKED);
+        assert!(refused_twice.collection_refused_at(E_NOTIMPL, 11_000));
+        assert_eq!((refused_twice.state(), refused_twice.refusal()), (UNKNOWN_COLLECTION, E_NOTIMPL));
+        let answered_in_between = Layout::new();
+        assert!(!answered_in_between.collection_refused_at(E_NOTIMPL, 10_000));
+        answered_in_between.collection_answered();
+        assert!(!answered_in_between.collection_refused_at(E_NOTIMPL, 12_000));
+        assert_eq!(answered_in_between.state(), UNCHECKED);
+        let across_tick_count_wrap = Layout::new();
+        assert!(!across_tick_count_wrap.collection_refused_at(E_NOTIMPL, u32::MAX - 500));
+        assert!(across_tick_count_wrap.collection_refused_at(E_NOTIMPL, 600));
     }
 
     #[test]
-    fn interface_ids_change_only_on_purpose() {
-        // A wrong id turns hiding off on every Windows, and leaves windows an earlier des-k
-        // hid stuck until you sign out: each is written twice, so a slip in one fails here.
+    fn interface_ids_are_written_twice_so_a_slip_that_would_strand_hidden_windows_fails() {
         let view = GUID::from_values(0x372E1D3B, 0x38D3, 0x42E4, [0xA1, 0x5B, 0x8A, 0xB2, 0xB1, 0x78, 0xF5, 0x13]);
-        let coll = GUID::from_values(0x1841C6D7, 0x4F9D, 0x42C0, [0xAF, 0x41, 0x87, 0x47, 0x53, 0x8F, 0x10, 0xE5]);
+        let collection = GUID::from_values(0x1841C6D7, 0x4F9D, 0x42C0, [0xAF, 0x41, 0x87, 0x47, 0x53, 0x8F, 0x10, 0xE5]);
         assert_eq!(IID_APPLICATION_VIEW, view);
-        assert_eq!(IID_VIEW_COLLECTION, coll);
+        assert_eq!(IID_VIEW_COLLECTION, collection);
     }
 }

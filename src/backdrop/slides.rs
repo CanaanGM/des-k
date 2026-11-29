@@ -1,270 +1,276 @@
-// The slideshows (spec 0028): each screen's workspace's place, listing a folder or set in
-// name order, shuffle, the next picture and its counted seconds, and the notes and current
-// picture the settings page and the overview read.
 use super::*;
-use super::paint::PAINTS;
+use super::paint::PAINTS_BY_WINDOW;
 
-/// A slideshow: one screen's workspace (spec 0028 AC-5).
-pub(super) type ShowKey = (String, usize);
+const INTERVAL_MINUTES_WHEN_UNSET: u16 = 30;
 
-/// One slideshow's place (spec 0028). Pictures are paths relative to the wallpapers folder.
-pub(super) struct Show {
-    pub(super) source: Source,          // a Folder or a Set
-    pub(super) current: Option<String>, // None: nothing to show yet, or nothing it can show (AC-8)
-    pub(super) next: Option<String>,    // decoded ahead while its workspace shows (AC-7); None: one picture
-    pub(super) bag: Vec<String>,        // shuffle's rest of this round (AC-3)
-    seconds: u32,            // counted while its picture showed (AC-4)
+pub(super) type SlideshowKey = (String, usize);
+
+pub(super) struct Slideshow {
+    pub(super) source: Source,
+    pub(super) current: Option<String>,
+    pub(super) next: Option<String>,
+    pub(super) shuffle_rest_of_round: Vec<String>,
+    seconds_shown: u32,
 }
 
-impl Show {
-    fn new(source: Source) -> Show {
-        Show { source, current: None, next: None, bag: Vec::new(), seconds: 0 }
+impl Slideshow {
+    fn new(source: Source) -> Slideshow {
+        Slideshow { source, current: None, next: None, shuffle_rest_of_round: Vec::new(), seconds_shown: 0 }
     }
 }
 
-/// The slideshows (spec 0028).
+fn set_edit_keeps_its_picture(show: &Slideshow, source: &Source) -> bool {
+    matches!((&show.source, source), (Source::Set(_), Source::Set(_))) && show.current.as_ref().is_some_and(|current| source.holds(current))
+}
+
+fn pick_next(show: &mut Slideshow, pictures: Result<Vec<String>, Problem>, shuffle: bool, shuffle_state: &mut u64) {
+    show.next = pictures.ok().and_then(|pictures| upcoming_picture(&pictures, show.current.as_deref(), shuffle, &mut show.shuffle_rest_of_round, shuffle_state));
+}
+
 impl Backdrop {
-    /// Keeps each slideshow whose value is the same, starts one whose value is new or changed,
-    /// and drops one whose screen is in the wish without it. A screen missing from the wish
-    /// keeps its slideshows until `forget_gone` (AC-9).
-    pub(super) fn sync_shows(&mut self) {
-        let (mut keep, mut fresh, mut renext) = (HashSet::new(), Vec::new(), Vec::new());
-        for w in &self.want {
-            for (i, f) in w.files.iter().enumerate() {
-                let Some(src @ (Source::Folder(_) | Source::Set(_))) = f else { continue };
-                let key = (w.id.clone(), i);
-                keep.insert(key.clone());
-                match self.shows.get_mut(&key) {
-                    Some(s) if s.source == *src => {}
-                    // A set edit keeps the picture showing now and its count when it is still in the set.
-                    Some(s) if matches!((&s.source, src), (Source::Set(_), Source::Set(_))) && s.current.as_ref().is_some_and(|c| src.holds(c)) => {
-                        s.source = src.clone();
-                        if !s.next.as_ref().is_some_and(|n| src.holds(n)) {
-                            renext.push(key);
+    pub(super) fn sync_slideshows(&mut self) {
+        let (mut kept, mut fresh, mut pick_next_for) = (HashSet::new(), Vec::new(), Vec::new());
+        for want in &self.wants {
+            for (ws, wallpaper) in want.wallpapers.iter().enumerate() {
+                let Some(source @ (Source::Folder(_) | Source::Set(_))) = wallpaper else { continue };
+                let key = (want.screen_id.clone(), ws);
+                kept.insert(key.clone());
+                match self.slideshows.get_mut(&key) {
+                    Some(show) if show.source == *source => {}
+                    Some(show) if set_edit_keeps_its_picture(show, source) => {
+                        show.source = source.clone();
+                        if !show.next.as_ref().is_some_and(|next| source.holds(next)) {
+                            pick_next_for.push(key);
                         }
                     }
                     _ => {
-                        self.shows.insert(key.clone(), Show::new(src.clone()));
+                        self.slideshows.insert(key.clone(), Slideshow::new(source.clone()));
                         fresh.push(key);
                     }
                 }
             }
         }
-        let present: HashSet<&str> = self.want.iter().map(|w| w.id.as_str()).collect();
-        let dropped: Vec<ShowKey> = self.shows.keys().filter(|k| present.contains(k.0.as_str()) && !keep.contains(*k)).cloned().collect();
-        for k in &dropped {
-            self.drop_show(k);
+        self.drop_slideshows_not_kept(&kept);
+        for key in &fresh {
+            self.start_over(key);
         }
-        for k in &fresh {
-            self.start(k);
-        }
-        for k in &renext {
-            self.renext(k);
+        for key in &pick_next_for {
+            self.pick_next_again(key);
         }
     }
 
-    pub(super) fn drop_show(&mut self, key: &ShowKey) {
-        self.shows.remove(key);
-        publish(key, None);
+    fn drop_slideshows_not_kept(&mut self, kept: &HashSet<SlideshowKey>) {
+        let present: HashSet<&str> = self.wants.iter().map(|want| want.screen_id.as_str()).collect();
+        let dropped: Vec<SlideshowKey> = self.slideshows.keys().filter(|key| present.contains(key.0.as_str()) && !kept.contains(*key)).cloned().collect();
+        for key in &dropped {
+            self.drop_slideshow(key);
+        }
     }
 
-    /// Drops the slideshows of a screen missing from the wish `GONE_CHECKS` checks in a row: one
-    /// gone longer starts over when it comes back (AC-9).
-    fn forget_gone(&mut self) {
-        let present: HashSet<&str> = self.want.iter().map(|w| w.id.as_str()).collect();
-        let away: HashSet<String> = self.shows.keys().filter(|k| !present.contains(k.0.as_str())).map(|k| k.0.clone()).collect();
-        self.gone.retain(|id, _| away.contains(id));
-        for id in away {
-            let checks = self.gone.entry(id.clone()).or_insert(0);
+    pub(super) fn drop_slideshow(&mut self, key: &SlideshowKey) {
+        self.slideshows.remove(key);
+        publish_current(key, None);
+    }
+
+    pub(super) fn empty_shuffle_rounds(&mut self) {
+        self.slideshows.values_mut().for_each(|show| show.shuffle_rest_of_round.clear());
+    }
+
+    fn forget_screens_gone_too_long(&mut self) {
+        let present: HashSet<&str> = self.wants.iter().map(|want| want.screen_id.as_str()).collect();
+        let away: HashSet<String> = self.slideshows.keys().filter(|key| !present.contains(key.0.as_str())).map(|key| key.0.clone()).collect();
+        self.missing_checks.retain(|screen_id, _| away.contains(screen_id));
+        for screen_id in away {
+            let checks = self.missing_checks.entry(screen_id.clone()).or_insert(0);
             *checks += 1;
-            if *checks >= GONE_CHECKS {
-                self.gone.remove(&id);
-                let keys: Vec<ShowKey> = self.shows.keys().filter(|k| k.0 == id).cloned().collect();
-                for k in &keys {
-                    self.drop_show(k);
-                }
+            if *checks < CHECKS_MISSING_BEFORE_SLIDESHOWS_RESTART {
+                continue;
+            }
+            self.missing_checks.remove(&screen_id);
+            let keys: Vec<SlideshowKey> = self.slideshows.keys().filter(|key| key.0 == screen_id).cloned().collect();
+            for key in &keys {
+                self.drop_slideshow(key);
             }
         }
     }
 
-    /// The slideshow's pictures that can show now, in AC-3's order: its folder's top level
-    /// pictures or its set's files, less those that failed as they are now (AC-8). Logs a
-    /// change in which ones can't be read, by count, never by name (AC-12).
-    fn readable(&mut self, key: &ShowKey) -> Result<Vec<String>, Problem> {
-        let Some(source) = self.shows.get(key).map(|s| s.source.clone()) else { return Err(Problem::Missing) };
-        let listed = list(&self.folder, &source)?;
-        let (ok, bad): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(f, stamp)| self.bad.get(f) != Some(stamp));
-        let bad: Vec<String> = bad.into_iter().map(|(f, _)| f).collect();
-        let name = source.key();
-        if self.skipped.get(&name) != Some(&bad) {
-            let n = bad.len();
-            if n > 0 {
-                let what = match (&source, n) {
-                    (Source::Set(_), _) => "of its pictures",
-                    (_, 1) => "picture in its folder",
-                    _ => "pictures in its folder",
-                };
-                warn!("backdrop: wallpaper.ws{}: {n} {what} can't be read, skipped", key.1 + 1);
-            }
-            self.skipped.insert(name, bad);
-        }
-        match ok.is_empty() {
+    fn readable_pictures(&mut self, key: &SlideshowKey) -> Result<Vec<String>, Problem> {
+        let Some(source) = self.slideshows.get(key).map(|show| show.source.clone()) else { return Err(Problem::Missing) };
+        let listed = list_pictures(&self.folder, &source)?;
+        let (readable, unreadable): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(file, stamp)| self.failed_at.get(file) != Some(stamp));
+        let unreadable: Vec<String> = unreadable.into_iter().map(|(file, _)| file).collect();
+        self.log_unreadable_if_changed(key.1, &source, unreadable);
+        match readable.is_empty() {
             true => Err(Problem::Unreadable),
-            false => Ok(ok.into_iter().map(|(f, _)| f).collect()),
+            false => Ok(readable.into_iter().map(|(file, _)| file).collect()),
         }
     }
 
-    /// Starts a slideshow over (AC-9): its first picture by name, or the first of a new random
-    /// order with shuffle. One with nothing to show shows your Windows wallpaper (AC-8).
-    fn start(&mut self, key: &ShowKey) {
-        let names = self.readable(key);
-        let (shuffle, rng) = (self.look.shuffle, &mut self.rng);
-        let Some(show) = self.shows.get_mut(key) else { return };
-        (show.current, show.next, show.seconds) = (None, None, 0);
-        show.bag.clear();
-        let problem = match names {
-            Ok(names) => {
-                show.current = if shuffle { draw(&mut show.bag, &names, None, rng) } else { names.first().cloned() };
-                show.next = upcoming(&names, show.current.as_deref(), shuffle, &mut show.bag, rng);
+    fn log_unreadable_if_changed(&mut self, ws: usize, source: &Source, unreadable: Vec<String>) {
+        let name = source.problem_key();
+        if self.unreadable_as_logged.get(&name) == Some(&unreadable) {
+            return;
+        }
+        let count = unreadable.len();
+        if count > 0 {
+            let what = match (source, count) {
+                (Source::Set(_), _) => "of its pictures",
+                (_, 1) => "picture in its folder",
+                _ => "pictures in its folder",
+            };
+            warn!("backdrop: wallpaper.ws{}: {count} {what} can't be read, skipped", ws + 1);
+        }
+        self.unreadable_as_logged.insert(name, unreadable);
+    }
+
+    fn slideshow_and_shuffle(&mut self, key: &SlideshowKey) -> Option<(&mut Slideshow, bool, &mut u64)> {
+        let show = self.slideshows.get_mut(key)?;
+        Some((show, self.look.shuffle, &mut self.shuffle_state))
+    }
+
+    fn start_over(&mut self, key: &SlideshowKey) {
+        let pictures = self.readable_pictures(key);
+        let Some((show, shuffle, shuffle_state)) = self.slideshow_and_shuffle(key) else { return };
+        (show.current, show.next, show.seconds_shown) = (None, None, 0);
+        show.shuffle_rest_of_round.clear();
+        let problem = match pictures {
+            Ok(pictures) => {
+                show.current = if shuffle { draw_from_shuffle(&mut show.shuffle_rest_of_round, &pictures, None, shuffle_state) } else { pictures.first().cloned() };
+                show.next = upcoming_picture(&pictures, show.current.as_deref(), shuffle, &mut show.shuffle_rest_of_round, shuffle_state);
                 None
             }
-            Err(p) => Some(p),
+            Err(problem) => Some(problem),
         };
-        publish(key, show.current.as_ref());
-        note(key.1, &show.source, problem);
+        publish_current(key, show.current.as_ref());
+        note_why_it_cant_show(key.1, &show.source, problem);
     }
 
-    /// Picks the slideshow's next picture again, listing its pictures afresh (AC-8).
-    fn renext(&mut self, key: &ShowKey) {
-        let names = self.readable(key);
-        let (shuffle, rng) = (self.look.shuffle, &mut self.rng);
-        let Some(show) = self.shows.get_mut(key) else { return };
-        show.next = names.ok().and_then(|n| upcoming(&n, show.current.as_deref(), shuffle, &mut show.bag, rng));
+    fn pick_next_again(&mut self, key: &SlideshowKey) {
+        let pictures = self.readable_pictures(key);
+        let Some((show, shuffle, shuffle_state)) = self.slideshow_and_shuffle(key) else { return };
+        pick_next(show, pictures, shuffle, shuffle_state);
     }
 
-    /// The 1 s check's part (AC-4): one second for each screen's shown slideshow while its
-    /// window shows its picture, and a change once its interval is up and the next picture is
-    /// ready (AC-7). A slideshow with nothing to show looks again, so a folder filled later
-    /// shows within 2 s (AC-8).
-    pub(super) fn slides(&mut self) {
-        if self.shows.is_empty() {
-            return; // AC-13
+    pub(super) fn tick_slideshows(&mut self) {
+        if self.slideshows.is_empty() {
+            return;
         }
-        self.forget_gone();
-        let idle: Vec<ShowKey> = self.shows.iter().filter(|(_, s)| s.current.is_none()).map(|(k, _)| k.clone()).collect();
+        self.forget_screens_gone_too_long();
+        let idle: Vec<SlideshowKey> = self.slideshows.iter().filter(|(_, show)| show.current.is_none()).map(|(key, _)| key.clone()).collect();
         let mut moved = !idle.is_empty();
-        for k in &idle {
-            self.start(k);
+        for key in &idle {
+            self.start_over(key);
         }
-        for j in 0..self.want.len().min(self.screens.len()) {
-            let w = &self.want[j];
-            let (key, size) = ((w.id.clone(), w.shown), size(&w.rect));
-            let limit = u32::from(w.intervals.get(w.shown).copied().unwrap_or(30)) * 60;
-            let (hwnd, fading) = (self.screens[j].hwnd.0 as isize, self.screens[j].fade.is_some());
-            let Some(show) = self.shows.get(&key) else { continue };
-            let Some(current) = &show.current else { continue };
-            let painted = PAINTS.with_borrow(|p| p.get(&hwnd).map(|p| p.pic.clone()));
-            let decoded = |f: &String| self.pictures.get(&(f.clone(), size)).map(|(_, d)| d.clone());
-            let on = self.status == Status::Shown && painted.zip(decoded(current)).is_some_and(|(a, b)| Rc::ptr_eq(&a, &b));
-            if !on {
-                continue; // not drawn: can't draw, or its picture is still decoding
-            }
-            let ready = show.next.as_ref().map(|n| decoded(n).is_some());
-            let show = self.shows.get_mut(&key).expect("read above");
-            show.seconds += 1;
-            // A change due during a fade on that screen waits for its end.
-            if show.seconds < limit || fading {
-                continue;
-            }
-            match ready {
-                Some(true) => {
-                    (show.current, show.seconds) = (show.next.take(), 0);
-                    publish(&key, show.current.as_ref());
-                    self.stepped.insert(hwnd);
-                    self.renext(&key);
-                    moved = true;
-                }
-                Some(false) => {} // it changes as soon as the next picture is decoded (AC-7)
-                None => {
-                    // One picture: look for more each interval.
-                    self.renext(&key);
-                    if let Some(show) = self.shows.get_mut(&key).filter(|s| s.next.is_none()) {
-                        show.seconds = 0;
-                    }
-                    moved = true;
-                }
-            }
+        for index in 0..self.wants.len().min(self.screens.len()) {
+            moved |= self.count_a_second_on(index);
         }
         if moved {
-            self.prune();
-            self.restamp(false);
+            self.drop_unwanted_and_stamp_new();
             self.queue_decode();
-            self.show();
+            self.show_pictures();
         }
     }
 
-    /// `file` can't be decoded as it is now: a slideshow showing it moves to the following
-    /// picture, and one about to show it picks another (AC-8).
-    pub(super) fn slide_failed(&mut self, file: &str) {
-        let keys: Vec<ShowKey> = self.shows.iter().filter(|(_, s)| s.current.as_deref() == Some(file) || s.next.as_deref() == Some(file)).map(|(k, _)| k.clone()).collect();
+    fn shows_its_picture(&self, hwnd: isize, decoded: Option<Rc<Dib>>) -> bool {
+        let painted = PAINTS_BY_WINDOW.with_borrow(|paints| paints.get(&hwnd).map(|paint| paint.picture.clone()));
+        self.status == Status::Shown && painted.zip(decoded).is_some_and(|(painted, decoded)| Rc::ptr_eq(&painted, &decoded))
+    }
+
+    fn count_a_second_on(&mut self, index: usize) -> bool {
+        let want = &self.wants[index];
+        let (key, size) = ((want.screen_id.clone(), want.shown_ws), size_px(&want.screen_rect_px));
+        let limit_seconds = u32::from(want.interval_minutes.get(want.shown_ws).copied().unwrap_or(INTERVAL_MINUTES_WHEN_UNSET)) * 60;
+        let (hwnd, fading) = (self.screens[index].hwnd.0 as isize, self.screens[index].fade.is_some());
+        let Some(show) = self.slideshows.get(&key) else { return false };
+        let Some(current) = &show.current else { return false };
+        let decoded = |file: &String| self.pictures.get(&(file.clone(), size)).map(|(_, dib)| dib.clone());
+        if !self.shows_its_picture(hwnd, decoded(current)) {
+            return false;
+        }
+        let next_ready = show.next.as_ref().map(|next| decoded(next).is_some());
+        let show = self.slideshows.get_mut(&key).expect("read above");
+        show.seconds_shown += 1;
+        let due = show.seconds_shown >= limit_seconds && !fading;
+        if !due {
+            return false;
+        }
+        match next_ready {
+            Some(true) => {
+                (show.current, show.seconds_shown) = (show.next.take(), 0);
+                publish_current(&key, show.current.as_ref());
+                self.next_change_is_a_slide.insert(hwnd);
+                self.pick_next_again(&key);
+                true
+            }
+            Some(false) => false,
+            None => {
+                self.look_for_more_pictures(&key);
+                true
+            }
+        }
+    }
+
+    fn look_for_more_pictures(&mut self, key: &SlideshowKey) {
+        self.pick_next_again(key);
+        if let Some(show) = self.slideshows.get_mut(key).filter(|show| show.next.is_none()) {
+            show.seconds_shown = 0;
+        }
+    }
+
+    pub(super) fn picture_failed(&mut self, file: &str) {
+        let keys: Vec<SlideshowKey> = self.slideshows.iter().filter(|(_, show)| show.current.as_deref() == Some(file) || show.next.as_deref() == Some(file)).map(|(key, _)| key.clone()).collect();
         for key in &keys {
-            let names = self.readable(key);
-            let (shuffle, rng) = (self.look.shuffle, &mut self.rng);
-            let Some(show) = self.shows.get_mut(key) else { continue };
+            let pictures = self.readable_pictures(key);
+            let Some((show, shuffle, shuffle_state)) = self.slideshow_and_shuffle(key) else { continue };
             if show.current.as_deref() != Some(file) {
-                show.next = names.ok().and_then(|n| upcoming(&n, show.current.as_deref(), shuffle, &mut show.bag, rng));
+                pick_next(show, pictures, shuffle, shuffle_state);
                 continue;
             }
-            show.seconds = 0;
-            let problem = match names {
-                Ok(names) => {
-                    show.current = if shuffle { draw(&mut show.bag, &names, Some(file), rng) } else { after(&names, file) };
-                    show.next = upcoming(&names, show.current.as_deref(), shuffle, &mut show.bag, rng);
+            show.seconds_shown = 0;
+            let problem = match pictures {
+                Ok(pictures) => {
+                    show.current = if shuffle { draw_from_shuffle(&mut show.shuffle_rest_of_round, &pictures, Some(file), shuffle_state) } else { after_by_name(&pictures, file) };
+                    show.next = upcoming_picture(&pictures, show.current.as_deref(), shuffle, &mut show.shuffle_rest_of_round, shuffle_state);
                     None
                 }
-                Err(p) => {
+                Err(problem) => {
                     (show.current, show.next) = (None, None);
-                    Some(p)
+                    Some(problem)
                 }
             };
-            publish(key, show.current.as_ref());
-            note(key.1, &show.source, problem);
+            publish_current(key, show.current.as_ref());
+            note_why_it_cant_show(key.1, &show.source, problem);
         }
         if !keys.is_empty() {
-            self.prune();
-            self.restamp(false);
+            self.drop_unwanted_and_stamp_new();
         }
     }
 }
 
-/// Sets slideshow `key`'s picture now for the overview and the settings page.
-fn publish(key: &ShowKey, current: Option<&String>) {
-    let mut all = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+fn publish_current(key: &SlideshowKey, current: Option<&String>) {
+    let mut all = SLIDESHOW_PICTURE_NOW.lock().unwrap_or_else(|e| e.into_inner());
     let changed = match current {
-        Some(c) => all.insert(key.clone(), c.clone()).as_ref() != Some(c),
+        Some(current) => all.insert(key.clone(), current.clone()).as_ref() != Some(current),
         None => all.remove(key).is_some(),
     };
     if changed {
-        CURRENT_GEN.fetch_add(1, Ordering::Relaxed);
+        SLIDESHOW_PICTURES_MOVED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Files why slideshow `source` of workspace `ws` (0 based) can't show, for its card row, and
-/// logs it once per change by key, never by name (AC-8, AC-12). Screens showing the same value
-/// share one note, so the line is not repeated per screen.
-fn note(ws: usize, source: &Source, problem: Option<Problem>) {
-    let name = source.key();
+fn note_why_it_cant_show(ws_index: usize, source: &Source, problem: Option<Problem>) {
+    let name = source.problem_key();
     if crate::wallpaper::problem(&name) == problem {
         return;
     }
-    let ws = ws + 1;
-    let set = matches!(source, Source::Set(_));
-    match (problem, set) {
+    let ws_number = ws_index + 1;
+    let is_set = matches!(source, Source::Set(_));
+    match (problem, is_set) {
         (None, _) => {}
-        (Some(Problem::Missing), false) => warn!("backdrop: the folder for wallpaper.ws{ws} is not in the wallpapers folder, that workspace shows your Windows wallpaper"),
-        (Some(Problem::Missing), true) => warn!("backdrop: none of the pictures for wallpaper.ws{ws} are in the wallpapers folder, that workspace shows your Windows wallpaper"),
-        (Some(Problem::Unreadable), true) => warn!("backdrop: none of the pictures for wallpaper.ws{ws} can be read, that workspace shows your Windows wallpaper"),
-        (Some(p), _) => warn!("backdrop: the folder for wallpaper.ws{ws} has {}, that workspace shows your Windows wallpaper", match p {
+        (Some(Problem::Missing), false) => warn!("backdrop: the folder for wallpaper.ws{ws_number} is not in the wallpapers folder, that workspace shows your Windows wallpaper"),
+        (Some(Problem::Missing), true) => warn!("backdrop: none of the pictures for wallpaper.ws{ws_number} are in the wallpapers folder, that workspace shows your Windows wallpaper"),
+        (Some(Problem::Unreadable), true) => warn!("backdrop: none of the pictures for wallpaper.ws{ws_number} can be read, that workspace shows your Windows wallpaper"),
+        (Some(other), _) => warn!("backdrop: the folder for wallpaper.ws{ws_number} has {}, that workspace shows your Windows wallpaper", match other {
             Problem::Empty => "no pictures in it",
             _ => "no picture that can be read",
         }),
@@ -272,76 +278,68 @@ fn note(ws: usize, source: &Source, problem: Option<Problem>) {
     crate::wallpaper::set_problem(&name, problem);
 }
 
-/// A slideshow's pictures as paths relative to the wallpapers folder, with their stamps, in
-/// AC-3's order: a folder's top level files with a picture's name, or a set's names that are
-/// files there now. Lists afresh each time, so pictures added or removed count (AC-8).
-fn list(folder: &std::path::Path, source: &Source) -> Result<Vec<(String, Stamp)>, Problem> {
-    let mut out: Vec<(String, Stamp)> = match source {
+fn list_pictures(folder: &std::path::Path, source: &Source) -> Result<Vec<(String, ModifiedOrMissing)>, Problem> {
+    let mut listed: Vec<(String, ModifiedOrMissing)> = match source {
         Source::Picture(_) => Vec::new(),
-        Source::Folder(f) => {
-            let dir = std::fs::read_dir(folder.join(f)).map_err(|_| Problem::Missing)?;
-            dir.flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok().filter(|n| crate::settings::parse::is_picture_name(n))?;
-                    let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
-                    Some((format!("{f}\\{name}"), meta.modified().ok()))
+        Source::Folder(subfolder) => {
+            let entries = std::fs::read_dir(folder.join(subfolder)).map_err(|_| Problem::Missing)?;
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok().filter(|name| crate::settings::parse::is_picture_name(name))?;
+                    let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+                    Some((format!("{subfolder}\\{name}"), meta.modified().ok()))
                 })
                 .collect()
         }
-        Source::Set(names) => names
+        Source::Set(files) => files
             .iter()
-            .filter_map(|n| {
-                let meta = std::fs::metadata(folder.join(n)).ok().filter(std::fs::Metadata::is_file)?;
-                Some((n.clone(), meta.modified().ok()))
+            .filter_map(|file| {
+                let meta = std::fs::metadata(folder.join(file)).ok().filter(std::fs::Metadata::is_file)?;
+                Some((file.clone(), meta.modified().ok()))
             })
             .collect(),
     };
-    if out.is_empty() {
+    if listed.is_empty() {
         return Err(if matches!(source, Source::Folder(_)) { Problem::Empty } else { Problem::Missing });
     }
-    out.sort_by(|a, b| name_order(&a.0, &b.0));
-    Ok(out)
+    listed.sort_by(|a, b| name_order(&a.0, &b.0));
+    Ok(listed)
 }
 
-/// The picture after `current` in AC-3's order among `names` (sorted that way), wrapping. A
-/// `current` no longer there still has its place by name.
-fn after(names: &[String], current: &str) -> Option<String> {
-    names.iter().find(|n| name_order(n, current).is_gt()).or(names.first()).cloned()
+fn after_by_name(pictures: &[String], current: &str) -> Option<String> {
+    pictures.iter().find(|picture| name_order(picture, current).is_gt()).or(pictures.first()).cloned()
 }
 
-/// The picture to show after `current`, or None when there is no other (AC-7).
-fn upcoming(names: &[String], current: Option<&str>, shuffle: bool, bag: &mut Vec<String>, rng: &mut u64) -> Option<String> {
+fn upcoming_picture(pictures: &[String], current: Option<&str>, shuffle: bool, shuffle_rest_of_round: &mut Vec<String>, shuffle_state: &mut u64) -> Option<String> {
     let current = current?;
-    if !names.iter().any(|n| n != current) {
+    if !pictures.iter().any(|picture| picture != current) {
         return None;
     }
     if !shuffle {
-        return after(names, current);
+        return after_by_name(pictures, current);
     }
-    match draw(bag, names, Some(current), rng)? {
-        n if n == current => draw(bag, names, Some(current), rng),
-        n => Some(n),
+    match draw_from_shuffle(shuffle_rest_of_round, pictures, Some(current), shuffle_state)? {
+        drawn if drawn == current => draw_from_shuffle(shuffle_rest_of_round, pictures, Some(current), shuffle_state),
+        drawn => Some(drawn),
     }
 }
 
-/// Shuffle's next picture (AC-3): the rest of this round, skipping pictures gone since; an
-/// empty round refills with a new random order whose first isn't `current`.
-fn draw(bag: &mut Vec<String>, names: &[String], current: Option<&str>, rng: &mut u64) -> Option<String> {
-    bag.retain(|n| names.contains(n));
-    if bag.is_empty() {
-        *bag = names.to_vec();
-        for i in (1..bag.len()).rev() {
-            bag.swap(i, (xorshift(rng) % (i as u64 + 1)) as usize);
+fn draw_from_shuffle(rest_of_round: &mut Vec<String>, pictures: &[String], current: Option<&str>, shuffle_state: &mut u64) -> Option<String> {
+    rest_of_round.retain(|picture| pictures.contains(picture));
+    if rest_of_round.is_empty() {
+        *rest_of_round = pictures.to_vec();
+        for index in (1..rest_of_round.len()).rev() {
+            rest_of_round.swap(index, (xorshift(shuffle_state) % (index as u64 + 1)) as usize);
         }
-        if bag.len() >= 2 && current.is_some_and(|c| bag[0] == c) {
-            let j = 1 + (xorshift(rng) % (bag.len() as u64 - 1)) as usize;
-            bag.swap(0, j);
+        if rest_of_round.len() >= 2 && current.is_some_and(|current| rest_of_round[0] == current) {
+            let other = 1 + (xorshift(shuffle_state) % (rest_of_round.len() as u64 - 1)) as usize;
+            rest_of_round.swap(0, other);
         }
     }
-    (!bag.is_empty()).then(|| bag.remove(0))
+    (!rest_of_round.is_empty()).then(|| rest_of_round.remove(0))
 }
 
-/// A small random number generator: plenty for an order of pictures, and no crate.
 fn xorshift(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x << 13;

@@ -1,12 +1,9 @@
-// Tests for the Overview card's live tiles.
 use super::*;
-use crate::settings_page::tests::{SETTINGS, fake_win, measure, take};
+use crate::settings_page::tests::{ONE_SETTINGS_TEST_AT_A_TIME, fake_win, measure, take};
 
-// AC-2: with 2 workspaces, the Overview picture's tiles 3 and 4 are empty slots that open
-// nothing; 1 and 2 open the picker.
 #[test]
-fn overview_tiles_past_your_count_open_nothing() {
-    let _one = SETTINGS.lock();
+fn with_2_workspaces_tiles_3_and_4_are_empty_slots_that_open_nothing_and_1_and_2_open_the_picker() {
+    let _one = ONE_SETTINGS_TEST_AT_A_TIME.lock();
     settings::store::use_for_test("workspaces = 2\n");
     let mut win = fake_win(ui::LIGHT, 1.0);
     let out = measure(&win);
@@ -16,5 +13,5 @@ fn overview_tiles_past_your_count_open_nothing() {
         _ => None,
     }).collect();
     assert_eq!(live, [(0, 0), (0, 1), (1, 0), (1, 1)]);
-    assert_eq!(win.geo.shows.len(), 4);
+    assert_eq!(win.picker_anchors.overview_tiles.len(), 4);
 }

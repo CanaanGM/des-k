@@ -1,279 +1,304 @@
-// The overview's mouse: a press, a click, hover with its X, and a drag with its ghost and the
-// drop that moves a window to another workspace or screen.
 use super::*;
-use super::layout::{Hit, Screen, Thumb, inside, thumb};
+use super::draw::paint_close_button;
+use super::layout::{Hit, LivePreview, Screen, inside, live_preview};
 
-/// Where a drag would drop, when the drop changes anything.
+const DRAGGED_OPACITY: u8 = 102;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Aim {
     Tile(usize),
     Spread,
 }
 
-/// The small live preview under the mouse during a drag (AC-7); its own popup, above every
-/// screen's overview, with Windows' rounded corners, shadow, and a 1 px edge in the text color
-/// (AC-OVR-5). Taken down when dropped.
 pub(super) struct Ghost {
-    hwnd: HWND,
+    popup: HWND,
     size: (i32, i32),
-    real: (i32, i32), // the window's own size
-    small: bool, // over a band: the size it will have in a tile
-    thumb: Option<Thumb>, // none: a plain card
+    window_size: (i32, i32),
+    tile_sized: bool,
+    preview: Option<LivePreview>,
 }
 
 impl Drop for Ghost {
     fn drop(&mut self) {
-        self.thumb = None; // before the popup it draws into
-        unsafe { let _ = DestroyWindow(self.hwnd); }
+        self.preview = None;
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        unsafe { let _ = DestroyWindow(self.popup); }
     }
 }
 
-/// A `w` wide picture of a `real` sized window.
-fn ghost_size(real: (i32, i32), w: i32) -> (i32, i32) {
-    (w, (w as i64 * real.1.max(1) as i64 / real.0.max(1) as i64) as i32)
+fn ghost_size(window_size: (i32, i32), w: i32) -> (i32, i32) {
+    (w, (w as i64 * window_size.1.max(1) as i64 / window_size.0.max(1) as i64) as i32)
 }
 
 pub(super) enum Stage {
-    Pressed,        // not yet past the drag distance: still a click
+    StillAClick,
     Moving(Ghost),
-    Cancelled,      // Esc or a right click: the release does nothing
+    Cancelled,
 }
 
-/// A press on a window, from its press to the button's release. The pressed popup holds the
-/// mouse capture throughout, so the drag can cross screens.
+#[derive(Clone)]
+pub(super) struct WindowHome {
+    pub(super) device: String,
+    pub(super) workspace: usize,
+}
+
 pub(super) struct Drag {
-    pub(super) hwnd: HWND,
-    pub(super) from: (String, usize), // where it lives: screen and workspace
-    pub(super) start: POINT,          // screen coordinates
-    pub(super) scale: f32,            // the pressed screen's, for the ghost's size
+    pub(super) window: HWND,
+    pub(super) home: WindowHome,
+    pub(super) pressed_at_on_screen: POINT,
+    pub(super) pressed_screen_scale: f32,
     pub(super) stage: Stage,
-    pub(super) aim: Option<(usize, Aim)>, // (screen, where) a drop now would land
+    pub(super) would_drop_on: Option<(usize, Aim)>,
 }
 
-pub(super) fn aim_rects(sc: &Screen, a: Aim) -> Vec<RECT> {
-    match a {
-        Aim::Tile(i) => sc.tile_ring(i).into_iter().collect(),
-        Aim::Spread => sc.spread_ring().to_vec(),
+pub(super) fn aim_rects(screen: &Screen, aim: Aim) -> Vec<RECT> {
+    match aim {
+        Aim::Tile(i) => screen.tile_ring(i).into_iter().collect(),
+        Aim::Spread => screen.spread_aim_ring_sides().to_vec(),
     }
 }
 
-/// The drag ghost for `src`: 240 dip wide at `scale`, the window's aspect, not shown yet.
-fn ghost(src: HWND, scale: f32) -> Option<Ghost> {
-    let real = ws::screens::real_rect(src);
-    let real = ((real.right - real.left).max(1), (real.bottom - real.top).max(1));
-    let (w, h) = ghost_size(real, (GHOST_W * scale).round() as i32);
-    let hwnd = ui::popup(GHOST_CLASS, Some(ghost_wndproc), WS_EX_TOPMOST | WS_EX_NOACTIVATE, false)?;
-    ui::border(hwnd, ui::theme().b.tx);
-    unsafe { let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
+fn drag_ghost(source: HWND, scale: f32) -> Option<Ghost> {
+    let real = ws::screens::real_rect(source);
+    let window_size = ((real.right - real.left).max(1), (real.bottom - real.top).max(1));
+    let (w, h) = ghost_size(window_size, (GHOST_W * scale).round() as i32);
+    let popup = ui::popup(GHOST_CLASS, Some(ghost_wndproc), WS_EX_TOPMOST | WS_EX_NOACTIVATE, false)?;
+    ui::border(popup, ui::theme().b.tx);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetWindowPos(popup, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    Some(Ghost { hwnd, size: (w, h), real, small: false, thumb: thumb(hwnd, src, full, full) })
+    Some(Ghost { popup, size: (w, h), window_size, tile_sized: false, preview: live_preview(popup, source, full, full) })
 }
 
-fn on_click(popup: HWND, pt: POINT) {
-    let hit = SESSION.with_borrow(|s| {
-        let sc = s.as_ref()?.screens.iter().find(|sc| sc.popup == popup)?;
-        Some((sc.device.clone(), sc.shown, sc.hit(pt)))
+fn on_click(popup: HWND, point: POINT) {
+    let hit = SESSION.with_borrow(|session| {
+        let screen = session.as_ref()?.screens.iter().find(|screen| screen.popup == popup)?;
+        Some((screen.device.clone(), screen.shown, screen.hit(point)))
     });
     match hit {
-        Some((_, _, Hit::Slot(h) | Hit::Mini(_, h))) => go(h),
-        Some((device, shown, Hit::Tile(i))) => show(&device, shown, i),
+        Some((_, _, Hit::SpreadWindow(window) | Hit::Mini { window, .. })) => go_to_window(window),
+        Some((device, shown, Hit::Tile(i))) => close_then_show(&device, shown, i),
         Some((.., Hit::Background)) => close(true),
         None => {}
     }
 }
 
-pub(super) fn on_middle_click(popup: HWND, pt: POINT) {
-    // During a drag the point is relative to the pressed popup, whichever screen it is on.
-    let hit = SESSION.with_borrow(|s| s.as_ref().filter(|s| s.drag.is_none())?.screens.iter().find(|sc| sc.popup == popup).map(|sc| sc.hit(pt)));
-    if let Some(Hit::Slot(h)) = hit {
-        close_window(popup, h);
+pub(super) fn on_middle_click(popup: HWND, point: POINT) {
+    let hit = SESSION.with_borrow(|session| session.as_ref().filter(|session| session.drag.is_none())?.screens.iter().find(|screen| screen.popup == popup).map(|screen| screen.hit(point)));
+    if let Some(Hit::SpreadWindow(window)) = hit {
+        ask_window_to_close(popup, window);
     }
 }
 
-/// A press on a window may become a drag: the popup takes the mouse capture, so the moves
-/// and the release come back to it from any screen.
-pub(super) fn on_press(popup: HWND, pt: POINT) {
-    let start = cursor();
-    let started = SESSION.with_borrow_mut(|s| {
-        let s = s.as_mut()?;
-        let sc = s.screens.iter().find(|sc| sc.popup == popup)?;
-        let (hwnd, ws) = match sc.hit(pt) {
-            Hit::Slot(h) => (h, sc.shown),
-            Hit::Mini(i, h) => (h, i),
+pub(super) fn on_press(popup: HWND, point: POINT) {
+    let pressed_at_on_screen = cursor();
+    let started = SESSION.with_borrow_mut(|session| {
+        let session = session.as_mut()?;
+        let screen = session.screens.iter().find(|screen| screen.popup == popup)?;
+        let (window, workspace) = match screen.hit(point) {
+            Hit::SpreadWindow(window) => (window, screen.shown),
+            Hit::Mini { tile, window } => (window, tile),
             _ => return None,
         };
-        s.drag = Some(Drag { hwnd, from: (sc.device.clone(), ws), start, scale: sc.scale, stage: Stage::Pressed, aim: None });
+        let home = WindowHome { device: screen.device.clone(), workspace };
+        session.drag = Some(Drag { window, home, pressed_at_on_screen, pressed_screen_scale: screen.scale, stage: Stage::StillAClick, would_drop_on: None });
         Some(())
     });
     if started.is_some() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
         unsafe { SetCapture(popup) };
     }
 }
 
-/// The dragged window's preview at 40% while it moves, as it was after (AC-OVR-4). High
-/// contrast keeps it whole and outlines it instead.
-pub(super) fn dim_source(hwnd: HWND, dim: bool) {
-    let opacity = if dim && !ui::theme().hc { 102 } else { 255 };
-    SESSION.with_borrow(|s| {
-        for sc in s.iter().flat_map(|s| &s.screens) {
-            for t in sc.all().filter(|x| x.hwnd == hwnd).filter_map(|x| x.thumb.as_ref()) {
-                t.set_opacity(opacity);
+pub(super) fn dim_dragged_preview(window: HWND, dim: bool) {
+    let opacity = if dim && !ui::theme().hc { DRAGGED_OPACITY } else { 255 };
+    SESSION.with_borrow(|session| {
+        for screen in session.iter().flat_map(|session| &session.screens) {
+            for preview in screen.all_previews().filter(|slot| slot.hwnd == window).filter_map(|slot| slot.preview.as_ref()) {
+                preview.set_opacity(opacity);
             }
         }
     });
 }
 
-/// Where a drop at `pt` (screen coordinates) would land when it changes anything, for a window
-/// living at `from`: a tile, or a spread. Never its own tile or spread (AC-OVR-4). Also the
-/// screen under the mouse and whether `pt` is over that screen's band.
-fn aim_at(s: &Session, pt: POINT, from: &(String, usize)) -> Option<(usize, Option<Aim>, bool)> {
-    let i = s.screens.iter().position(|sc| inside(&sc.rect, pt))?;
-    let sc = &s.screens[i];
-    let local = POINT { x: pt.x - sc.rect.left, y: pt.y - sc.rect.top };
-    let own = |ws: usize| (sc.device.as_str(), ws) == (from.0.as_str(), from.1);
-    let aim = match sc.tiles.iter().position(|t| inside(&t.rect, local)) {
-        Some(k) => (!own(k)).then_some(Aim::Tile(k)),
-        None => (inside(&sc.spread_area(), local) && !own(sc.shown)).then_some(Aim::Spread),
+struct Pointed {
+    screen: usize,
+    aim: Option<Aim>,
+    over_band: bool,
+}
+
+fn pointed_at(session: &Session, point: POINT, home: &WindowHome) -> Option<Pointed> {
+    let i = session.screens.iter().position(|screen| inside(&screen.monitor_rect, point))?;
+    let screen = &session.screens[i];
+    let local = POINT { x: point.x - screen.monitor_rect.left, y: point.y - screen.monitor_rect.top };
+    let is_home = |workspace: usize| (screen.device.as_str(), workspace) == (home.device.as_str(), home.workspace);
+    let aim = match screen.tiles.iter().position(|tile| inside(&tile.rect, local)) {
+        Some(tile) => (!is_home(tile)).then_some(Aim::Tile(tile)),
+        None => (inside(&screen.spread_area(), local) && !is_home(screen.shown)).then_some(Aim::Spread),
     };
-    Some((i, aim, local.y < sc.band_h()))
+    Some(Pointed { screen: i, aim, over_band: local.y < screen.band_h() })
 }
 
-/// A move with a window pressed: past the drag distance the ghost appears, then follows the
-/// mouse, and the place a drop would land gets its ring. False when nothing is pressed, so the
-/// move is an ordinary one.
-pub(super) fn drag_move() -> bool {
-    let pt = cursor();
-    let pressed = SESSION.with_borrow(|s| {
-        let d = s.as_ref()?.drag.as_ref()?;
-        let moving = match &d.stage {
-            Stage::Pressed => false,
+enum Press {
+    Cancelled,
+    Held { window: HWND, pressed_at_on_screen: POINT, scale: f32, moving: bool },
+}
+
+fn press_now() -> Option<Press> {
+    SESSION.with_borrow(|session| {
+        let drag = session.as_ref()?.drag.as_ref()?;
+        let moving = match &drag.stage {
+            Stage::StillAClick => false,
             Stage::Moving(_) => true,
-            Stage::Cancelled => return Some(None),
+            Stage::Cancelled => return Some(Press::Cancelled),
         };
-        Some(Some((d.hwnd, d.start, d.scale, moving)))
-    });
-    let Some(pressed) = pressed else { return false };
-    // Cancelled: nothing moves until the release.
-    let Some((hwnd, start, scale, moving)) = pressed else { return true };
-    if !moving {
-        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
-        if (pt.x - start.x).abs() <= cx && (pt.y - start.y).abs() <= cy {
-            return true;
-        }
-        let Some(g) = ghost(hwnd, scale) else {
-            warn!("overview: drag preview for {} not created", ws::views::who(hwnd));
-            return true;
-        };
-        // The X would sit on a window that is now moving.
-        let old = SESSION.with_borrow_mut(|s| {
-            let s = s.as_mut()?;
-            s.drag.as_mut()?.stage = Stage::Moving(g);
-            s.hover.take()
-        });
-        hover_changed(old);
-        dim_source(hwnd, true);
-        // The chosen ring hides and the bar says what a drop does.
-        invalidate_rects(SESSION.with_borrow(|s| s.as_ref().map(Session::drag_rects)).unwrap_or_default());
+        Some(Press::Held { window: drag.window, pressed_at_on_screen: drag.pressed_at_on_screen, scale: drag.pressed_screen_scale, moving })
+    })
+}
+
+pub(super) fn drag_move() -> bool {
+    let point = cursor();
+    let Some(press) = press_now() else { return false };
+    let Press::Held { window, pressed_at_on_screen, scale, moving } = press else { return true };
+    if !moving && !start_moving(window, pressed_at_on_screen, scale, point) {
+        return true;
     }
-    // The bar speaks on the screen under the mouse.
-    let on = SESSION.with_borrow(|s| s.as_ref().and_then(|s| s.screens.iter().find(|sc| inside(&sc.rect, pt)).map(|sc| sc.popup)));
-    if let Some(p) = on {
-        follow_mouse(p);
+    let on = SESSION.with_borrow(|session| session.as_ref().and_then(|session| session.screens.iter().find(|screen| inside(&screen.monitor_rect, point)).map(|screen| screen.popup)));
+    if let Some(popup) = on {
+        select_screen_under_mouse(popup);
     }
-    let changed = SESSION.with_borrow_mut(|s| {
-        let s = s.as_mut()?;
-        let from = s.drag.as_ref()?.from.clone();
-        let (i, aim, over_band) = aim_at(s, pt, &from).unwrap_or((usize::MAX, None, false));
-        let before = s.drag.as_ref()?.aim;
-        let now = aim.map(|a| (i, a));
-        let rects: Vec<(HWND, RECT)> = [before, now].into_iter().flatten().filter(|_| before != now).flat_map(|(k, a)| aim_rects(&s.screens[k], a).into_iter().map(move |r| (k, r))).map(|(k, r)| (s.screens[k].popup, r)).collect();
-        // Over a band the picture takes its size in that screen's tiles, so the tile it aims
-        // at stays in view; it changes size only on crossing the band's rule (AC-OVR-5).
-        let tile = s.screens.get(i).map(|sc| (sc.tile_size().0, sc.size().0, sc.scale));
-        let d = s.drag.as_mut()?;
-        d.aim = now;
-        let Stage::Moving(g) = &mut d.stage else { return None };
-        let mut resized = None;
-        if let Some((tw, sw, sc_scale)) = tile
-            && over_band != g.small
-        {
-            g.small = over_band;
-            let w = if over_band { ((g.real.0 as i64 * tw as i64 / sw.max(1) as i64) as i32).max((GHOST_MIN * sc_scale).round() as i32) } else { (GHOST_W * d.scale).round() as i32 };
-            g.size = ghost_size(g.real, w);
-            if let Some(t) = &g.thumb {
-                t.place(RECT { left: 0, top: 0, right: g.size.0, bottom: g.size.1 });
-            }
-            resized = Some(g.size);
-        }
-        Some((g.hwnd, g.size, resized, rects))
-    });
-    let Some((ghost_hwnd, (w, h), resized, rects)) = changed else { return true };
+    let Some((ghost, (w, h), resized, rects)) = aim_and_size_ghost(point) else { return true };
     invalidate_rects(rects);
     let flags = if resized.is_some() { SWP_NOACTIVATE | SWP_SHOWWINDOW } else { SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW };
-    unsafe { let _ = SetWindowPos(ghost_hwnd, Some(HWND_TOPMOST), pt.x - w / 2, pt.y - h / 2, w, h, flags); }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetWindowPos(ghost, Some(HWND_TOPMOST), point.x - w / 2, point.y - h / 2, w, h, flags); }
     true
 }
 
-/// The release: a drop after a drag, a click otherwise, nothing after a cancel.
-pub(super) fn on_release(popup: HWND, pt: POINT) {
-    let marks = SESSION.with_borrow(|s| s.as_ref().map(Session::drag_rects)).unwrap_or_default();
-    let drag = SESSION.with_borrow_mut(|s| s.as_mut()?.drag.take());
-    // After the take, so the capture change finds no drag to cancel.
+fn start_moving(window: HWND, pressed_at_on_screen: POINT, scale: f32, point: POINT) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let (drag_x, drag_y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+    if (point.x - pressed_at_on_screen.x).abs() <= drag_x && (point.y - pressed_at_on_screen.y).abs() <= drag_y {
+        return false;
+    }
+    let Some(ghost) = drag_ghost(window, scale) else {
+        warn!("overview: drag preview for {} not created", ws::views::who(window));
+        return false;
+    };
+    let old = SESSION.with_borrow_mut(|session| {
+        let session = session.as_mut()?;
+        session.drag.as_mut()?.stage = Stage::Moving(ghost);
+        session.hovered.take()
+    });
+    hover_changed(old);
+    dim_dragged_preview(window, true);
+    invalidate_rects(SESSION.with_borrow(|session| session.as_ref().map(Session::rects_a_drag_repaints)).unwrap_or_default());
+    true
+}
+
+type GhostMove = (HWND, (i32, i32), Option<(i32, i32)>, Vec<(HWND, RECT)>);
+
+fn aim_and_size_ghost(point: POINT) -> Option<GhostMove> {
+    SESSION.with_borrow_mut(|session| {
+        let session = session.as_mut()?;
+        let home = session.drag.as_ref()?.home.clone();
+        let Pointed { screen, aim, over_band } = pointed_at(session, point, &home).unwrap_or(Pointed { screen: usize::MAX, aim: None, over_band: false });
+        let before = session.drag.as_ref()?.would_drop_on;
+        let now = aim.map(|aim| (screen, aim));
+        let rects = aim_rects_to_repaint(session, before, now);
+        let tile = session.screens.get(screen).map(|screen| (screen.tile_size().0, screen.size().0, screen.scale));
+        let drag = session.drag.as_mut()?;
+        drag.would_drop_on = now;
+        let Stage::Moving(ghost) = &mut drag.stage else { return None };
+        let resized = tile.and_then(|tile| resize_ghost_on_crossing_the_band(ghost, over_band, tile, drag.pressed_screen_scale));
+        Some((ghost.popup, ghost.size, resized, rects))
+    })
+}
+
+fn aim_rects_to_repaint(session: &Session, before: Option<(usize, Aim)>, now: Option<(usize, Aim)>) -> Vec<(HWND, RECT)> {
+    [before, now]
+        .into_iter()
+        .flatten()
+        .filter(|_| before != now)
+        .flat_map(|(k, aim)| aim_rects(&session.screens[k], aim).into_iter().map(move |rect| (k, rect)))
+        .map(|(k, rect)| (session.screens[k].popup, rect))
+        .collect()
+}
+
+fn resize_ghost_on_crossing_the_band(ghost: &mut Ghost, over_band: bool, (tile_w, screen_w, screen_scale): (i32, i32, f32), pressed_screen_scale: f32) -> Option<(i32, i32)> {
+    if over_band == ghost.tile_sized {
+        return None;
+    }
+    ghost.tile_sized = over_band;
+    let w = if over_band {
+        ((ghost.window_size.0 as i64 * tile_w as i64 / screen_w.max(1) as i64) as i32).max((GHOST_LEAST_OVER_BAND * screen_scale).round() as i32)
+    } else {
+        (GHOST_W * pressed_screen_scale).round() as i32
+    };
+    ghost.size = ghost_size(ghost.window_size, w);
+    if let Some(preview) = &ghost.preview {
+        preview.draw_whole_into(RECT { left: 0, top: 0, right: ghost.size.0, bottom: ghost.size.1 });
+    }
+    Some(ghost.size)
+}
+
+pub(super) fn on_release(popup: HWND, point: POINT) {
+    let marks = SESSION.with_borrow(|session| session.as_ref().map(Session::rects_a_drag_repaints)).unwrap_or_default();
+    let drag = SESSION.with_borrow_mut(|session| session.as_mut()?.drag.take());
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     unsafe { let _ = ReleaseCapture(); }
-    if let Some(d) = &drag
-        && !matches!(d.stage, Stage::Pressed)
+    if let Some(drag) = &drag
+        && !matches!(drag.stage, Stage::StillAClick)
     {
-        dim_source(d.hwnd, false);
+        dim_dragged_preview(drag.window, false);
         invalidate_rects(marks);
     }
     match drag {
         Some(Drag { stage: Stage::Cancelled, .. }) => {}
-        Some(d @ Drag { stage: Stage::Moving(_), .. }) => drop_at(d),
-        _ => on_click(popup, pt),
+        Some(drag @ Drag { stage: Stage::Moving(_), .. }) => drop_where_released(drag),
+        _ => on_click(popup, point),
     }
 }
 
-/// Esc or a right click during a drag: the ghost goes, and the release does nothing. False
-/// when no drag is under way, so Esc closes the overview as usual.
+pub(super) fn capture_lost() {
+    let marks = SESSION.with_borrow(|session| session.as_ref().map(Session::rects_a_drag_repaints)).unwrap_or_default();
+    if let Some(drag) = SESSION.with_borrow_mut(|session| session.as_mut()?.drag.take()) {
+        dim_dragged_preview(drag.window, false);
+        invalidate_rects(marks);
+    }
+}
+
 pub(super) fn cancel_drag() -> bool {
-    let marks = SESSION.with_borrow(|s| s.as_ref().map(Session::drag_rects)).unwrap_or_default();
-    let old = SESSION.with_borrow_mut(|s| {
-        let d = s.as_mut()?.drag.as_mut()?;
-        d.aim = None;
-        matches!(d.stage, Stage::Moving(_)).then(|| (d.hwnd, std::mem::replace(&mut d.stage, Stage::Cancelled)))
+    let marks = SESSION.with_borrow(|session| session.as_ref().map(Session::rects_a_drag_repaints)).unwrap_or_default();
+    let old = SESSION.with_borrow_mut(|session| {
+        let drag = session.as_mut()?.drag.as_mut()?;
+        drag.would_drop_on = None;
+        matches!(drag.stage, Stage::Moving(_)).then(|| (drag.window, std::mem::replace(&mut drag.stage, Stage::Cancelled)))
     });
-    // The ghost goes here, outside the borrow.
-    let Some((hwnd, _)) = old else { return false };
-    dim_source(hwnd, false);
+    let Some((window, _)) = old else { return false };
+    dim_dragged_preview(window, false);
     invalidate_rects(marks);
     true
 }
 
-/// Move the dragged window to the workspace under the mouse, on any screen. Its own place,
-/// or anywhere that is neither a tile nor a spread, changes nothing.
-fn drop_at(d: Drag) {
-    let pt = cursor();
-    let target = SESSION.with_borrow(|s| {
-        s.as_ref()?.screens.iter().find_map(|sc| {
-            let r = sc.rect;
-            inside(&r, pt).then(|| (sc.popup, sc.device.clone(), sc.drop_target(POINT { x: pt.x - r.left, y: pt.y - r.top })))
+fn drop_where_released(drag: Drag) {
+    let point = cursor();
+    let target = SESSION.with_borrow(|session| {
+        session.as_ref()?.screens.iter().find_map(|screen| {
+            let monitor = screen.monitor_rect;
+            inside(&monitor, point).then(|| (screen.popup, screen.device.clone(), screen.drop_target(POINT { x: point.x - monitor.left, y: point.y - monitor.top })))
         })
     });
-    let (hwnd, from) = (d.hwnd, d.from.clone());
-    drop(d); // the ghost goes before the window moves
+    let (window, home) = (drag.window, drag.home.clone());
+    drop(drag);
     let Some((popup, device, Some(to))) = target else { return };
-    if (device.as_str(), to) == (from.0.as_str(), from.1) {
+    if (device.as_str(), to) == (home.device.as_str(), home.workspace) {
         return;
     }
-    match ws::moves::place(hwnd, &device, to) {
+    match ws::moves::place(window, &device, to) {
         Ok(()) => {
-            // Hidden now: Esc must not hand focus to a window you can't see.
             if to != ws::views::active(&device) {
-                SESSION.with_borrow_mut(|s| {
-                    if let Some(s) = s.as_mut().filter(|s| s.came_from == hwnd) {
-                        s.came_from = HWND::default();
-                    }
-                });
+                stop_giving_focus_back_to(window);
             }
             rebuild();
         }
@@ -281,54 +306,58 @@ fn drop_at(d: Drag) {
             info!("overview: a window is gone");
             rebuild();
         }
-        Err(Miss::CantMove | Miss::Unplugged) => note(popup, Note::CantMove),
+        Err(Miss::CantMove | Miss::Unplugged) => show_note(popup, Note::CantMove),
     }
 }
 
-/// The selection follows the mouse onto another screen, at that screen's first window, so
-/// the keys always act on the screen you are looking at; the bar moves with it.
-fn follow_mouse(popup: HWND) {
-    let rects = SESSION.with_borrow_mut(|s| {
-        let s = s.as_mut()?;
-        let i = s.screens.iter().position(|sc| sc.popup == popup)?;
-        if i == s.selected.0 {
+fn stop_giving_focus_back_to(window: HWND) {
+    SESSION.with_borrow_mut(|session| {
+        if let Some(session) = session.as_mut().filter(|session| session.came_from == window) {
+            session.came_from = HWND::default();
+        }
+    });
+}
+
+fn select_screen_under_mouse(popup: HWND) {
+    let rects = SESSION.with_borrow_mut(|session| {
+        let session = session.as_mut()?;
+        let i = session.screens.iter().position(|screen| screen.popup == popup)?;
+        if i == session.selected.screen {
             return None;
         }
-        let marks = |s: &Session| {
-            let sc = s.screens.get(s.selected.0)?;
-            Some([Some(sc.bar_strip()), s.selected.1.and_then(|h| sc.mark_rect(h))].into_iter().flatten().map(|r| (sc.popup, r)).collect::<Vec<_>>())
+        let marks = |session: &Session| {
+            let screen = session.screens.get(session.selected.screen)?;
+            Some([Some(screen.bar_strip()), session.selected.window.and_then(|window| screen.ring_and_label_rect(window))].into_iter().flatten().map(|rect| (screen.popup, rect)).collect::<Vec<_>>())
         };
-        let mut out = marks(s).unwrap_or_default();
-        s.selected = (i, s.screens[i].first());
-        out.extend(marks(s).unwrap_or_default());
+        let mut out = marks(session).unwrap_or_default();
+        session.selected = Selected { screen: i, window: session.screens[i].top_left_window() };
+        out.extend(marks(session).unwrap_or_default());
         Some(out)
     });
     invalidate_rects(rects.unwrap_or_default());
 }
 
-/// Track the spread window and the tile under the mouse, for their marks, the X and the
-/// `"hover"` labels.
-pub(super) fn on_move(popup: HWND, pt: POINT) {
-    follow_mouse(popup);
-    let changed = SESSION.with_borrow_mut(|s| {
-        let s = s.as_mut()?;
-        let sc = s.screens.iter().find(|sc| sc.popup == popup)?;
-        let hit = sc.hit(pt);
+pub(super) fn track_hover(popup: HWND, point: POINT) {
+    select_screen_under_mouse(popup);
+    let changed = SESSION.with_borrow_mut(|session| {
+        let session = session.as_mut()?;
+        let screen = session.screens.iter().find(|screen| screen.popup == popup)?;
+        let hit = screen.hit(point);
         let new = match hit {
-            Hit::Slot(h) => Some((popup, h)),
+            Hit::SpreadWindow(window) => Some((popup, window)),
             _ => None,
         };
         let tile = match hit {
-            Hit::Tile(i) | Hit::Mini(i, _) => Some((popup, i)),
+            Hit::Tile(tile) | Hit::Mini { tile, .. } => Some((popup, tile)),
             _ => None,
         };
-        let old_tile = std::mem::replace(&mut s.tile_hover, tile);
+        let old_tile = std::mem::replace(&mut session.hovered_tile, tile);
         let tiles: Vec<(HWND, RECT)> = if old_tile != tile {
-            [old_tile, tile].into_iter().flatten().filter_map(|(p, i)| s.screens.iter().find(|sc| sc.popup == p)?.tile_ring(i).map(|r| (p, r))).collect()
+            [old_tile, tile].into_iter().flatten().filter_map(|(popup, i)| session.screens.iter().find(|screen| screen.popup == popup)?.tile_ring(i).map(|rect| (popup, rect))).collect()
         } else {
             Vec::new()
         };
-        let old = std::mem::replace(&mut s.hover, new);
+        let old = std::mem::replace(&mut session.hovered, new);
         Some(((old != new).then_some(old), tiles))
     });
     let Some((hover, tiles)) = changed else { return };
@@ -338,63 +367,102 @@ pub(super) fn on_move(popup: HWND, pt: POINT) {
     }
 }
 
-/// After `hover` changed from `old`: the X moves to the hovered window (or hides), and the
-/// old and new rings and labels redraw. Every screen, since the mouse may have crossed onto
-/// another one.
-pub(super) fn hover_changed(old: Option<(HWND, HWND)>) {
-    let Some((buttons, marks)) = SESSION.with_borrow(|s| {
-        let s = s.as_ref()?;
-        let at = |sc: &Screen| s.hover.filter(|(p, _)| *p == sc.popup).and_then(|(_, h)| sc.close_spot(h));
-        // A window no longer laid out repaints its whole popup.
-        let mark = |(p, h): (HWND, HWND)| {
-            let sc = s.screens.iter().find(|sc| sc.popup == p);
-            (p, sc.and_then(|sc| sc.mark_rect(h)))
+pub(super) fn hover_changed(old: Option<PopupAndWindow>) {
+    let Some((buttons, marks)) = SESSION.with_borrow(|session| {
+        let session = session.as_ref()?;
+        let spot = |screen: &Screen| session.hovered.filter(|(popup, _)| *popup == screen.popup).and_then(|(_, window)| screen.close_button_spot(window));
+        let ring_and_label_or_whole_popup = |(popup, window): PopupAndWindow| {
+            let screen = session.screens.iter().find(|screen| screen.popup == popup);
+            (popup, screen.and_then(|screen| screen.ring_and_label_rect(window)))
         };
-        Some((s.screens.iter().map(|sc| (sc.close_btn, at(sc))).collect::<Vec<_>>(), [old, s.hover].into_iter().flatten().map(mark).collect::<Vec<_>>()))
+        let buttons = session.screens.iter().map(|screen| (screen.hover_close_button, spot(screen))).collect::<Vec<_>>();
+        Some((buttons, [old, session.hovered].into_iter().flatten().map(ring_and_label_or_whole_popup).collect::<Vec<_>>()))
     }) else {
         return;
     };
-    unsafe {
-        for (b, at) in buttons {
-            match at {
-                Some(pt) => { let _ = SetWindowPos(b, Some(HWND_TOPMOST), pt.x, pt.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
-                None => { let _ = ShowWindow(b, SW_HIDE); }
-            }
+    for (button, spot) in buttons {
+        match spot {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+            Some(point) => unsafe { let _ = SetWindowPos(button, Some(HWND_TOPMOST), point.x, point.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); },
+            // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+            None => unsafe { let _ = ShowWindow(button, SW_HIDE); },
         }
-        for (p, r) in marks {
-            let _ = InvalidateRect(Some(p), r.as_ref().map(|r| r as *const RECT), false);
-        }
+    }
+    for (popup, rect) in marks {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+        unsafe { let _ = InvalidateRect(Some(popup), rect.as_ref().map(|rect| rect as *const RECT), false); }
     }
 }
 
-/// The X's click closes the window it sits on.
-pub(super) fn on_close_click() {
-    if let Some((popup, h)) = SESSION.with_borrow(|s| s.as_ref().and_then(|s| s.hover)) {
-        close_window(popup, h);
+pub(super) fn on_close_button_click() {
+    if let Some((popup, window)) = SESSION.with_borrow(|session| session.as_ref().and_then(|session| session.hovered)) {
+        ask_window_to_close(popup, window);
     }
 }
 
-unsafe extern "system" fn ghost_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            // What a window Windows draws nothing for shows: a plain card.
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(hwnd, &mut ps);
-                let card = CreateSolidBrush(ui::color::cref(ui::theme().b.card));
-                FillRect(dc, &ps.rcPaint, card);
-                let _ = DeleteObject(card.into());
-                let _ = EndPaint(hwnd, &ps);
-                LRESULT(0)
-            }
-            WM_ERASEBKGND => LRESULT(1),
-            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
-                ui::border(hwnd, ui::theme().b.tx);
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+fn start_hot_close_button(button: HWND) {
+    CLOSE_BUTTON_HOT.set(true);
+    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: button, dwHoverTime: 0 };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+    paint_close_button(button, true);
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+pub(super) unsafe extern "system" fn close_button_wndproc(button: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE if !CLOSE_BUTTON_HOT.get() => {
+            start_hot_close_button(button);
+            LRESULT(0)
         }
+        WM_MOUSELEAVE => {
+            CLOSE_BUTTON_HOT.set(false);
+            paint_close_button(button, false);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            paint_close_button(button, CLOSE_BUTTON_HOT.get());
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            on_close_button_click();
+            LRESULT(0)
+        }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        _ => unsafe { DefWindowProcW(button, message, wparam, lparam) },
+    }
+}
+
+fn paint_plain_card(popup: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe {
+        let dc = BeginPaint(popup, &mut paint);
+        let card = CreateSolidBrush(ui::color::cref(ui::theme().b.card));
+        FillRect(dc, &paint.rcPaint, card);
+        let _ = DeleteObject(card.into());
+        let _ = EndPaint(popup, &paint);
+    }
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn ghost_wndproc(popup: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_PAINT => {
+            paint_plain_card(popup);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            ui::border(popup, ui::theme().b.tx);
+            // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+            let _ = unsafe { InvalidateRect(Some(popup), None, false) };
+            LRESULT(0)
+        }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        _ => unsafe { DefWindowProcW(popup, message, wparam, lparam) },
     }
 }

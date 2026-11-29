@@ -1,131 +1,149 @@
-// The page's text box: a Windows EDIT shared by the popup words and the name boxes, shown over
-// the field with focus (spec 0022 AC-10, spec 0023 AC-13).
 use super::*;
 use crate::settings_page::cards::attention::WORDS;
 use crate::settings_page::cards::colors::path_of;
-use crate::settings_page::cards::names::{Nm, name_edit, name_held, name_look, name_title};
-
-// ---- The page's text box (spec 0022 AC-10, spec 0023 AC-13) ----
-//
-// A Windows EDIT, as the finder's search box is, so typing, selection, IME and the clipboard
-// all work. It serves whichever text field has the page's focus, the popup words or a name, and
-// shows only while one does, over the field the page paints; the rest of the time the page
-// paints the text, so a menu or the color picker drawn over the page is never covered by it.
+use crate::settings_page::cards::names::{NameRow, name_edit, state_and_saved_text, name_look, name_title};
 
 thread_local! {
     pub(super) static BOX_EDIT: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
-    static BOX_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static BOX_OWN_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     pub(super) static BOX_FONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    // The field it serves, and for a name the screen it writes for, as it was when the box
-    // took that field: leaving saves where you typed, whatever the card shows by then.
-    pub(super) static BOX_FOR: RefCell<Option<(Ctl, Option<String>)>> = const { RefCell::new(None) };
-    // What it shows while empty, and in which ink: a name box's hint.
-    pub(super) static BOX_HINT: RefCell<(String, u32)> = const { RefCell::new((String::new(), 0)) };
+    pub(super) static BOX_FIELD_AS_TAKEN: RefCell<Option<(Ctl, Option<String>)>> = const { RefCell::new(None) };
+    pub(super) static BOX_EMPTY_HINT: RefCell<(String, u32)> = const { RefCell::new((String::new(), 0)) };
 }
 
-pub(super) fn make_box(page: HWND, inst: windows::Win32::Foundation::HINSTANCE) {
-    unsafe {
-        let style = WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-        let Ok(e) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), style, 0, 0, 0, 0, Some(page), None, Some(inst), None) else {
-            return warn!("settings page: no text box for the popup words and names");
-        };
-        BOX_PROC.set(SetWindowLongPtrW(e, GWLP_WNDPROC, box_proc as *const () as isize));
-        BOX_EDIT.set(Some(e));
-    }
+pub(super) fn make_box(page: HWND, program: HINSTANCE) {
+    let style = WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let Ok(e) = (unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), style, 0, 0, 0, 0, Some(page), None, Some(program), None) }) else {
+        return warn!("settings page: no text box for the popup words and names");
+    };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    BOX_OWN_PROC.set(unsafe { SetWindowLongPtrW(e, GWLP_WNDPROC, box_proc as *const () as isize) });
+    BOX_EDIT.set(Some(e));
 }
 
 pub(super) fn edit_text(e: HWND) -> String {
     let mut buf = [0u16; settings::ATTENTION_MAX + 1];
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
     let n = unsafe { GetWindowTextW(e, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// Puts `text` in the box with the caret at its end.
-fn set_edit(e: HWND, text: &str) {
-    unsafe {
-        let _ = SetWindowTextW(e, &windows::core::HSTRING::from(text));
-        let end = GetWindowTextLengthW(e) as usize;
-        SendMessageW(e, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+fn caret_to_end(e: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let end = unsafe { GetWindowTextLengthW(e) } as usize;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    unsafe { SendMessageW(e, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize))) };
+}
+
+fn set_text_caret_at_end(e: HWND, text: &str) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let _ = unsafe { SetWindowTextW(e, &windows::core::HSTRING::from(text)) };
+    caret_to_end(e);
+}
+
+struct BoxWish {
+    page: HWND,
+    field: Option<(Ctl, Option<String>)>,
+    at_px: Option<(i32, i32, i32, i32)>,
+    font: HFONT,
+    file_text: String,
+    hint: (String, u32),
+}
+
+fn box_wish(w: &Win) -> BoxWish {
+    let s = settings::get();
+    let open = w.menu.is_some() || w.pick.is_some() || w.chooser.is_some();
+    let can_type = settings::store::parse_error().is_none() && !open;
+    let (field, file_text, hint) = match w.focus {
+        Some(Ctl::Words) if can_type && s.attention_enabled => (Some((Ctl::Words, None)), s.attention_text.clone(), (String::new(), 0)),
+        Some(Ctl::Name(row)) if can_type => {
+            let l = name_look(w, &s, row);
+            (Some((Ctl::Name(row), l.writes_for_screen_or_all)), l.shown_without_focus, (l.hint_when_empty, painted_theme(w).b.hint))
+        }
+        _ => (None, String::new(), (String::new(), 0)),
+    };
+    let at = field.as_ref().and_then(|(c, _)| w.hits.iter().find(|h| h.ctl == *c && h.group == IN_COLUMN)).map(|h| h.at);
+    let at = at.filter(|b| b.1 >= w.banners_h && b.1 + b.3 <= w.client_h);
+    let s = w.scale;
+    let px = |(x, y, bw, bh): Bx| ((x * s).round() as i32, (y * s).round() as i32, (bw * s).round() as i32, (bh * s).round() as i32);
+    BoxWish { page: w.hwnd, field, at_px: at.map(|b| px((b.0 + 12.0, b.1 + 6.0, b.2 - 24.0, 20.0))), font: w.fonts.get(F::Body), file_text, hint }
+}
+
+pub(super) fn place_box() {
+    let Some(e) = BOX_EDIT.get() else { return };
+    let Some(wish) = get(box_wish) else { return };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let typing = unsafe { GetFocus() } == e;
+    let Some(at) = wish.at_px else { return hide_box(e, wish.page, typing) };
+    if typing && BOX_FIELD_AS_TAKEN.with_borrow(|f| *f != wish.field) {
+        return save_the_field_left_then_place_again(e, wish.page);
+    }
+    if !typing {
+        take_the_field(e, &wish);
+    }
+    if BOX_EMPTY_HINT.replace(wish.hint.clone()) != wish.hint {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        let _ = unsafe { InvalidateRect(Some(e), None, true) };
+    }
+    follow_the_font_and_its_margins(e, wish.font);
+    let (x, y, bw, bh) = at;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let _ = unsafe { SetWindowPos(e, None, x, y, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    if !typing && unsafe { GetFocus() } == wish.page {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        let _ = unsafe { SetFocus(Some(e)) };
+        caret_to_end(e);
     }
 }
 
-/// Shows the box over the field that has the page's focus while it can be typed in, and moves
-/// Windows' keyboard focus to match; moving on to another field saves the one it leaves first.
-/// It takes the file's text only while it has no focus, so a reload never overwrites what you
-/// are typing.
-pub(super) fn place_box() {
-    let Some(e) = BOX_EDIT.get() else { return };
-    let Some((page, want, at, font, held, hint)) = get(|w| {
-        let s = settings::get();
-        let open = w.menu.is_some() || w.pick.is_some() || w.chooser.is_some();
-        let can = settings::store::parse_error().is_none() && !open;
-        let (want, held, hint) = match w.focus {
-            Some(Ctl::Words) if can && s.attention_enabled => (Some((Ctl::Words, None)), s.attention_text.clone(), (String::new(), 0)),
-            Some(Ctl::Name(row)) if can => {
-                let l = name_look(w, &s, row);
-                (Some((Ctl::Name(row), l.screen)), l.shown, (l.hint, painted(w).b.hint))
-            }
-            _ => (None, String::new(), (String::new(), 0)),
+fn hide_box(e: HWND, page: HWND, typing: bool) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let _ = unsafe { ShowWindow(e, SW_HIDE) };
+    if typing {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        let _ = unsafe { SetFocus(Some(page)) };
+    }
+}
+
+fn save_the_field_left_then_place_again(e: HWND, page: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let _ = unsafe { SetFocus(Some(page)) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    if unsafe { GetFocus() } != e {
+        place_box();
+    }
+}
+
+fn take_the_field(e: HWND, wish: &BoxWish) {
+    if BOX_FIELD_AS_TAKEN.with_borrow(|f| *f != wish.field) {
+        let (utf16_limit, name) = match wish.field {
+            Some((Ctl::Name(row), _)) => (settings::NAME_MAX, name_title(row)),
+            _ => (settings::ATTENTION_MAX, "Popup words".to_string()),
         };
-        let at = want.as_ref().and_then(|(c, _)| w.hits.iter().find(|h| h.ctl == *c && h.group == 1)).map(|h| h.at);
-        let at = at.filter(|b| b.1 >= w.fixed && b.1 + b.3 <= w.vh);
-        let s = w.scale;
-        let px = |(x, y, bw, bh): Bx| ((x * s).round() as i32, (y * s).round() as i32, (bw * s).round() as i32, (bh * s).round() as i32);
-        (w.hwnd, want, at.map(|b| px((b.0 + 12.0, b.1 + 6.0, b.2 - 24.0, 20.0))), w.fonts.get(F::Body), held, hint)
-    }) else {
-        return;
-    };
-    unsafe {
-        let has = GetFocus() == e;
-        let Some((x, y, bw, bh)) = at else {
-            let _ = ShowWindow(e, SW_HIDE);
-            if has {
-                let _ = SetFocus(Some(page)); // leaving the box saves it
-            }
-            return;
-        };
-        // Another field has it: leaving that one saves it, and lays out, which places it again.
-        if has && BOX_FOR.with_borrow(|f| *f != want) {
-            let _ = SetFocus(Some(page));
-            if GetFocus() != e {
-                place_box();
-            }
-            return;
-        }
-        if !has {
-            if BOX_FOR.with_borrow(|f| *f != want) {
-                // Windows counts UTF-16 units, as the parser does (spec 0022 AC-9, spec 0023 AC-2).
-                let (limit, name) = match want {
-                    Some((Ctl::Name(row), _)) => (settings::NAME_MAX, name_title(row)),
-                    _ => (settings::ATTENTION_MAX, "Popup words".to_string()),
-                };
-                SendMessageW(e, EM_SETLIMITTEXT, Some(WPARAM(limit)), Some(LPARAM(0)));
-                uia::name_control(e, &name);
-                BOX_FOR.set(want);
-            }
-            if edit_text(e) != held {
-                set_edit(e, &held);
-            }
-        }
-        if BOX_HINT.replace(hint.clone()) != hint {
-            let _ = InvalidateRect(Some(e), None, true);
-        }
-        // A new font (the page's dpi changed) sets the margins back to the font's own.
-        if BOX_FONT.replace(font.0 as isize) != font.0 as isize {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        unsafe { SendMessageW(e, EM_SETLIMITTEXT, Some(WPARAM(utf16_limit)), Some(LPARAM(0))) };
+        uia::name_control(e, &name);
+        BOX_FIELD_AS_TAKEN.set(wish.field.clone());
+    }
+    if edit_text(e) != wish.file_text {
+        set_text_caret_at_end(e, &wish.file_text);
+    }
+}
+
+fn follow_the_font_and_its_margins(e: HWND, font: HFONT) {
+    if BOX_FONT.replace(font.0 as isize) != font.0 as isize {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        unsafe {
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
             SendMessageW(e, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM(0)));
         }
-        let _ = SetWindowPos(e, None, x, y, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if !has && GetFocus() == page {
-            let _ = SetFocus(Some(e));
-            let end = GetWindowTextLengthW(e) as usize;
-            SendMessageW(e, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
-        }
     }
 }
 
-/// Saves the box's words: empty or the default removes the key (AC-10), anything else is
-/// written as typed, and unchanged words write nothing.
 fn save_words(text: &str) {
     let saved = settings::get().attention_text.clone();
     if text.trim().is_empty() || text == settings::ATTENTION_TEXT {
@@ -137,113 +155,136 @@ fn save_words(text: &str) {
     }
 }
 
-/// Saves a name box (spec 0023 AC-12, AC-13). A failed write keeps your text for its row, shown
-/// as Not saved, until a good save or Esc; a save, or text that writes nothing, forgets it.
-fn save_name(screen: Option<String>, row: Nm, text: &str, enter: bool) {
-    let _ = set(|w| w.unsaved.retain(|u| !(u.0 == screen && u.1 == row)));
+fn save_name(screen: Option<String>, row: NameRow, text: &str, enter: bool) {
+    let _ = set(|w| w.unsaved_names.retain(|u| !(u.0 == screen && u.1 == row)));
     match name_edit(&settings::get(), screen.as_deref(), row, text, enter) {
         None => layout(),
         Some(edit) => {
             if !wrote(edit, &name_title(row)) {
-                let _ = set(|w| w.unsaved.push((screen, row, text.to_string())));
+                let _ = set(|w| w.unsaved_names.push((screen, row, text.to_string())));
                 layout();
             }
         }
     }
 }
 
-/// Saves the field the box serves.
 fn save_box(text: &str, enter: bool) {
-    match BOX_FOR.with_borrow(|f| f.clone()) {
+    match BOX_FIELD_AS_TAKEN.with_borrow(|f| f.clone()) {
         Some((Ctl::Name(row), screen)) => save_name(screen, row, text, enter),
         Some((Ctl::Words, _)) => save_words(text),
         _ => {}
     }
 }
 
-/// The text the box's field holds in the file, and whether your text for it failed to save.
-fn box_saved() -> (String, bool) {
-    match BOX_FOR.with_borrow(|f| f.clone()) {
+fn file_text_and_unsaved() -> (String, bool) {
+    match BOX_FIELD_AS_TAKEN.with_borrow(|f| f.clone()) {
         Some((Ctl::Name(row), screen)) => {
-            let failed = get(|w| w.unsaved.iter().any(|u| u.0 == screen && u.1 == row)) == Some(true);
-            (name_held(&settings::get(), screen.as_deref(), row).1, failed)
+            let unsaved = get(|w| w.unsaved_names.iter().any(|u| u.0 == screen && u.1 == row)) == Some(true);
+            (state_and_saved_text(&settings::get(), screen.as_deref(), row).1, unsaved)
         }
         _ => (settings::get().attention_text.clone(), false),
     }
 }
 
-unsafe extern "system" fn box_proc(e: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        let own: WNDPROC = std::mem::transmute(BOX_PROC.get());
-        let page = GetParent(e).unwrap_or_default();
-        match m {
-            WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
-                // The page's own keys: Tab, Up and Down move on, as from any stop.
-                VK_TAB | VK_UP | VK_DOWN => {
-                    let _ = PostMessageW(Some(page), m, wp, lp);
-                    return LRESULT(0);
-                }
-                // Saves and stays. Text that failed to save stays in the box to try again.
-                VK_RETURN => {
-                    save_box(&edit_text(e), true);
-                    let (now, failed) = box_saved();
-                    if !failed && edit_text(e) != now {
-                        set_edit(e, &now);
-                    }
-                    return LRESULT(0);
-                }
-                // Esc puts back the saved text; with nothing changed it is the page's Esc.
-                VK_ESCAPE => {
-                    let (saved, failed) = box_saved();
-                    if edit_text(e) == saved && !failed {
-                        let _ = PostMessageW(Some(page), m, wp, lp);
-                    } else {
-                        if let Some((Ctl::Name(row), screen)) = BOX_FOR.with_borrow(|f| f.clone()) {
-                            let _ = set(|w| w.unsaved.retain(|u| !(u.0 == screen && u.1 == row)));
-                        }
-                        set_edit(e, &saved);
-                        layout();
-                    }
-                    return LRESULT(0);
-                }
-                _ => {}
-            },
-            // Their characters would only beep.
-            WM_CHAR if matches!(wp.0, 0x09 | 0x0D | 0x1B) => return LRESULT(0),
-            WM_MOUSEWHEEL => return SendMessageW(page, m, Some(wp), Some(lp)),
-            WM_KILLFOCUS => {
-                let r = CallWindowProcW(own, e, m, wp, lp);
-                let text = edit_text(e);
-                let _ = set(|w| {
-                    w.words = None;
-                    w.typed = None;
-                });
-                save_box(&text, false);
-                layout();
-                return r;
-            }
-            // An empty name box shows its hint as the page paints it: without Common Controls 6,
-            // which des-k's manifest does not ask for, an EDIT has no cue banner of its own.
-            WM_PAINT => {
-                let r = CallWindowProcW(own, e, m, wp, lp);
-                let (hint, ink) = BOX_HINT.with_borrow(|h| h.clone());
-                if !hint.is_empty() && GetWindowTextLengthW(e) == 0 {
-                    let dc = GetDC(Some(e));
-                    let font = HGDIOBJ(SendMessageW(e, WM_GETFONT, None, None).0 as *mut _);
-                    let was = SelectObject(dc, font);
-                    SetTextColor(dc, ui::color::cref(ink));
-                    SetBkMode(dc, TRANSPARENT);
-                    let _ = HideCaret(Some(e));
-                    let text: Vec<u16> = hint.encode_utf16().collect();
-                    let _ = TextOutW(dc, 0, 0, &text);
-                    let _ = ShowCaret(Some(e));
-                    SelectObject(dc, was);
-                    ReleaseDC(Some(e), dc);
-                }
-                return r;
-            }
-            _ => {}
-        }
-        CallWindowProcW(own, e, m, wp, lp)
+fn pass_to_page(page: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    let _ = unsafe { PostMessageW(Some(page), m, wp, lp) };
+    LRESULT(0)
+}
+
+fn save_and_stay(e: HWND) -> LRESULT {
+    save_box(&edit_text(e), true);
+    let (now, unsaved) = file_text_and_unsaved();
+    if !unsaved && edit_text(e) != now {
+        set_text_caret_at_end(e, &now);
     }
+    LRESULT(0)
+}
+
+fn put_back_or_pass_esc(e: HWND, page: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (saved, unsaved) = file_text_and_unsaved();
+    if edit_text(e) == saved && !unsaved {
+        return pass_to_page(page, m, wp, lp);
+    }
+    if let Some((Ctl::Name(row), screen)) = BOX_FIELD_AS_TAKEN.with_borrow(|f| f.clone()) {
+        let _ = set(|w| w.unsaved_names.retain(|u| !(u.0 == screen && u.1 == row)));
+    }
+    set_text_caret_at_end(e, &saved);
+    layout();
+    LRESULT(0)
+}
+
+fn on_key(e: HWND, page: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    match VIRTUAL_KEY(wp.0 as u16) {
+        VK_TAB | VK_UP | VK_DOWN => Some(pass_to_page(page, m, wp, lp)),
+        VK_RETURN => Some(save_and_stay(e)),
+        VK_ESCAPE => Some(put_back_or_pass_esc(e, page, m, wp, lp)),
+        _ => None,
+    }
+}
+
+fn would_only_beep(ch: usize) -> bool {
+    matches!(ch, 0x09 | 0x0D | 0x1B)
+}
+
+fn call_own(own: WNDPROC, e: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    unsafe { CallWindowProcW(own, e, m, wp, lp) }
+}
+
+fn on_kill_focus(own: WNDPROC, e: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = call_own(own, e, m, wp, lp);
+    let text = edit_text(e);
+    let _ = set(|w| {
+        w.typed_words = None;
+        w.typed_name = None;
+    });
+    save_box(&text, false);
+    layout();
+    r
+}
+
+fn paint_own_cue_banner(own: WNDPROC, e: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = call_own(own, e, m, wp, lp);
+    let (hint, ink) = BOX_EMPTY_HINT.with_borrow(|h| h.clone());
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    if !hint.is_empty() && unsafe { GetWindowTextLengthW(e) } == 0 {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+        unsafe {
+            let dc = GetDC(Some(e));
+            let font = HGDIOBJ(SendMessageW(e, WM_GETFONT, None, None).0 as *mut _);
+            let was = SelectObject(dc, font);
+            SetTextColor(dc, ui::color::cref(ink));
+            SetBkMode(dc, TRANSPARENT);
+            let _ = HideCaret(Some(e));
+            let text: Vec<u16> = hint.encode_utf16().collect();
+            let _ = TextOutW(dc, 0, 0, &text);
+            let _ = ShowCaret(Some(e));
+            SelectObject(dc, was);
+            ReleaseDC(Some(e), dc);
+        }
+    }
+    r
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn box_proc(e: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    let own: WNDPROC = unsafe { std::mem::transmute(BOX_OWN_PROC.get()) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let page = unsafe { GetParent(e) }.unwrap_or_default();
+    match m {
+        WM_KEYDOWN => {
+            if let Some(r) = on_key(e, page, m, wp, lp) {
+                return r;
+            }
+        }
+        WM_CHAR if would_only_beep(wp.0) => return LRESULT(0),
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        WM_MOUSEWHEEL => return unsafe { SendMessageW(page, m, Some(wp), Some(lp)) },
+        WM_KILLFOCUS => return on_kill_focus(own, e, m, wp, lp),
+        WM_PAINT => return paint_own_cue_banner(own, e, m, wp, lp),
+        _ => {}
+    }
+    call_own(own, e, m, wp, lp)
 }

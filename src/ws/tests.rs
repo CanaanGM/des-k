@@ -1,4 +1,3 @@
-// Tests for ws's core (back's target), and the helpers the other ws tests share.
 use super::*;
 
 pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -6,25 +5,22 @@ pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
 }
 
 pub(super) fn with_hidden(active: usize, hidden: &[&[isize]]) -> Monitor {
-    let mut m = Monitor::with(hidden.len());
-    m.active = active;
-    m.hidden = hidden.iter().map(|l| l.to_vec()).collect();
-    m
+    let mut monitor = Monitor::with_workspaces(hidden.len());
+    monitor.active = active;
+    monitor.hidden = hidden.iter().map(|l| l.to_vec()).collect();
+    monitor
 }
 
-// Back must land on a real workspace other than the shown one, or do nothing but the card:
-// a fresh start, a workspace a smaller count removed, and a resize that moved the screen onto
-// its own last workspace all have nowhere to go (spec 0024 AC-4).
 #[test]
-fn back_goes_only_to_a_workspace_that_still_exists() {
-    let mut m = with_hidden(2, &[&[], &[], &[], &[]]);
-    assert_eq!(m.back_target(4), None, "des-k just started: no switch yet");
-    m.last_switch = Some((Instant::now(), 0));
-    assert_eq!(m.back_target(4), Some(0));
-    m.last_switch = Some((Instant::now(), 3));
-    assert_eq!(m.back_target(3), None, "workspace 4 is gone");
-    m.last_switch = Some((Instant::now(), 2));
-    assert_eq!(m.back_target(4), None, "already shown");
+fn back_goes_only_to_a_workspace_that_exists_and_is_not_shown_so_it_never_lands_nowhere() {
+    let mut monitor = with_hidden(2, &[&[], &[], &[], &[]]);
+    assert_eq!(monitor.back_target(4), None, "des-k just started: no switch yet");
+    monitor.last_switch = Some((Instant::now(), 0));
+    assert_eq!(monitor.back_target(4), Some(0));
+    monitor.last_switch = Some((Instant::now(), 3));
+    assert_eq!(monitor.back_target(3), None, "workspace 4 is gone");
+    monitor.last_switch = Some((Instant::now(), 2));
+    assert_eq!(monitor.back_target(4), None, "already shown");
 }
 
 pub(super) fn spot(x: i32, state: char) -> Spot {

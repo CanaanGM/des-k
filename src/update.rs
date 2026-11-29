@@ -1,7 +1,3 @@
-// Check for updates, only when you click it in the tray (spec 0015): one WinHTTP request on a
-// worker thread asks GitHub where releases/latest redirects, reads the version from that one
-// header, and posts the answer to the tray window. Downloads nothing, runs nothing: the only
-// thing des-k ever opens because of it is a release page URL it builds from three numbers.
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::{
@@ -11,19 +7,15 @@ use windows::Win32::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// Window message to the tray window (a thread message is lost while a menu is open), wParam
-/// and lParam from `pack`. Its own id: main's loop matches thread messages by id alone.
 pub const WM_UPDATE: u32 = WM_APP + 13;
 
 pub(crate) const HOST: PCWSTR = w!("github.com");
-const LATEST: PCWSTR = w!("/CanaanGM/des-k/releases/latest");
-const RELEASES: &str = "https://github.com/CanaanGM/des-k/releases";
-const TAG: &str = "https://github.com/CanaanGM/des-k/releases/tag/";
+const LATEST_RELEASE_PATH: PCWSTR = w!("/CanaanGM/des-k/releases/latest");
+const RELEASES_PAGE_WHEN_NONE_IS_PUBLISHED: &str = "https://github.com/CanaanGM/des-k/releases";
+const TAG_PAGE_BEFORE_THE_VERSION: &str = "https://github.com/CanaanGM/des-k/releases/tag/";
 pub(crate) const TIMEOUT_MS: i32 = 10_000;
 
-/// A check or an install (spec 0018) is in flight: set by `check` or `install::start`, cleared
-/// by that worker's guard on every exit (AC-6).
-pub(crate) static RUNNING: AtomicBool = AtomicBool::new(false);
+pub(crate) static CHECK_OR_INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u16, pub u16, pub u16);
@@ -51,18 +43,15 @@ pub enum Fail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Newer(Version),
-    /// GitHub's newest, not newer than the running des-k.
-    Newest(Version),
+    UpToDate(Version),
     Failed(Fail),
 }
 
 impl Fail {
-    /// The balloon's words; the details went to the log from the worker.
-    pub fn words(self) -> String {
+    pub fn balloon_words(self) -> String {
         self.reason() + " des-k carries on as before."
     }
 
-    /// What went wrong, one sentence (the install's balloon reuses it, spec 0018).
     pub fn reason(self) -> String {
         match self {
             Fail::NoConnection => "No connection to GitHub.".to_string(),
@@ -78,8 +67,7 @@ impl Fail {
         }
     }
 
-    /// The code `pack` carries, and the number beside it (the status for `Status`).
-    pub(crate) fn code(self) -> (usize, u16) {
+    pub(crate) fn code_and_status(self) -> (usize, u16) {
         match self {
             Fail::NoConnection => (0, 0),
             Fail::Timeout => (1, 0),
@@ -94,13 +82,13 @@ impl Fail {
         }
     }
 
-    pub(crate) fn from_code(code: usize, n: u16) -> Option<Fail> {
+    pub(crate) fn from_code_and_status(code: usize, status: u16) -> Option<Fail> {
         Some(match code {
             0 => Fail::NoConnection,
             1 => Fail::Timeout,
             2 => Fail::Certificate,
             3 => Fail::ProxyLogin,
-            4 => Fail::Status(n),
+            4 => Fail::Status(status),
             5 => Fail::NoRelease,
             6 => Fail::Moved,
             7 => Fail::BadTag,
@@ -111,111 +99,109 @@ impl Fail {
     }
 }
 
-/// Exactly `X.Y.Z`, each part plain digits that fit 16 bits.
-pub fn parse_version(s: &str) -> Option<Version> {
-    let mut parts = s.split('.').map(|p| if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) { p.parse::<u16>().ok() } else { None });
-    let v = Version(parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(v)
+pub fn parse_version(text: &str) -> Option<Version> {
+    let mut parts = text.split('.').map(|p| if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) { p.parse::<u16>().ok() } else { None });
+    let version = Version(parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
 }
 
-/// The redirect's target must be this repo's tag page and nothing after the version, so a
-/// changed or odd answer fails loudly instead of naming a wrong version (AC-4, AC-7).
-pub fn parse_location(loc: &str) -> Result<Version, Fail> {
-    if loc == RELEASES {
+pub fn parse_location(location: &str) -> Result<Version, Fail> {
+    if location == RELEASES_PAGE_WHEN_NONE_IS_PUBLISHED {
         return Err(Fail::NoRelease);
     }
-    let tag = loc.strip_prefix(TAG).ok_or(Fail::Moved)?;
+    let tag = location.strip_prefix(TAG_PAGE_BEFORE_THE_VERSION).ok_or(Fail::Moved)?;
     tag.strip_prefix('v').and_then(parse_version).ok_or(Fail::BadTag)
 }
 
-/// From the HTTP status and `Location` to GitHub's newest version.
-fn redirect(status: u16, location: Option<&str>) -> Result<Version, Fail> {
+fn newest_from_redirect(status: u16, location: Option<&str>) -> Result<Version, Fail> {
     match (status, location) {
-        (301 | 302, Some(loc)) => parse_location(loc),
+        (301 | 302, Some(location)) => parse_location(location),
         (407, _) => Err(Fail::ProxyLogin),
         (n, _) => Err(Fail::Status(n)),
     }
 }
 
 pub fn answer(newest: Version, ours: Version) -> Answer {
-    if newest > ours { Answer::Newer(newest) } else { Answer::Newest(newest) }
+    if newest > ours { Answer::Newer(newest) } else { Answer::UpToDate(newest) }
 }
 
-/// The running des-k's version; the release job checks it equals the tag.
 pub fn ours() -> Option<Version> {
     parse_version(env!("CARGO_PKG_VERSION"))
 }
 
-/// Built from the three numbers, never the `Location` text (AC-7).
-pub fn page(v: Version) -> String {
-    format!("{TAG}v{v}")
+pub fn release_page(version: Version) -> String {
+    format!("{TAG_PAGE_BEFORE_THE_VERSION}v{version}")
 }
 
-/// wParam: kind (0 newer, 1 newest, 2 failed) | fail code << 8 | major << 16.
-/// lParam: minor << 16 | patch, or the status for `Status`. Fits 32 bit params too.
-pub fn pack(a: Answer) -> (WPARAM, LPARAM) {
-    let ver = |kind: usize, v: Version| (WPARAM(kind | (v.0 as usize) << 16), LPARAM(((v.1 as u32) << 16 | v.2 as u32) as isize));
-    match a {
-        Answer::Newer(v) => ver(0, v),
-        Answer::Newest(v) => ver(1, v),
+const KIND_NEWER: usize = 0;
+const KIND_UP_TO_DATE: usize = 1;
+const KIND_FAILED: usize = 2;
+const FAIL_CODE_SHIFT: usize = 8;
+const MAJOR_SHIFT: usize = 16;
+const MINOR_SHIFT: u32 = 16;
+
+pub fn pack(answer: Answer) -> (WPARAM, LPARAM) {
+    let with_version = |kind: usize, v: Version| (WPARAM(kind | (v.0 as usize) << MAJOR_SHIFT), LPARAM(((v.1 as u32) << MINOR_SHIFT | v.2 as u32) as isize));
+    match answer {
+        Answer::Newer(v) => with_version(KIND_NEWER, v),
+        Answer::UpToDate(v) => with_version(KIND_UP_TO_DATE, v),
         Answer::Failed(f) => {
-            let (code, n) = f.code();
-            (WPARAM(2 | code << 8), LPARAM(n as isize))
+            let (code, status) = f.code_and_status();
+            (WPARAM(KIND_FAILED | code << FAIL_CODE_SHIFT), LPARAM(status as isize))
         }
     }
 }
 
 pub fn unpack(wp: WPARAM, lp: LPARAM) -> Option<Answer> {
-    let l = lp.0 as u32;
-    let v = Version((wp.0 >> 16) as u16, (l >> 16) as u16, l as u16);
+    let low = lp.0 as u32;
+    let version = Version((wp.0 >> MAJOR_SHIFT) as u16, (low >> MINOR_SHIFT) as u16, low as u16);
     match wp.0 & 0xFF {
-        0 => Some(Answer::Newer(v)),
-        1 => Some(Answer::Newest(v)),
-        2 => Fail::from_code((wp.0 >> 8) & 0xFF, l as u16).map(Answer::Failed),
+        KIND_NEWER => Some(Answer::Newer(version)),
+        KIND_UP_TO_DATE => Some(Answer::UpToDate(version)),
+        KIND_FAILED => Fail::from_code_and_status((wp.0 >> FAIL_CODE_SHIFT) & 0xFF, low as u16).map(Answer::Failed),
         _ => None,
     }
 }
 
 pub fn running() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    CHECK_OR_INSTALL_RUNNING.load(Ordering::SeqCst)
 }
 
-/// From the tray's menu, main thread. One check at a time (AC-6).
 pub fn check(tray: HWND) {
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    if CHECK_OR_INSTALL_RUNNING.swap(true, Ordering::SeqCst) {
         warn!("update check: one is already running, this click is ignored");
         return;
     }
     info!("update check: asking GitHub for the newest des-k");
-    let hwnd = tray.0 as isize; // an HWND is not Send
+    let sendable_tray = tray.0 as isize;
     let spawned = std::thread::Builder::new().name("update".into()).spawn(move || {
-        let mut guard = Guard { hwnd, posted: false };
-        guard.post(run());
+        let mut guard = OneAnswerOnEveryExit { tray: sendable_tray, posted: false };
+        guard.post(ask_github());
     });
     if let Err(e) = spawned {
         warn!("update check: thread not started: {e}");
-        Guard { hwnd, posted: false }.post(Answer::Failed(Fail::Crashed));
+        OneAnswerOnEveryExit { tray: sendable_tray, posted: false }.post(Answer::Failed(Fail::Crashed));
     }
 }
 
-/// Clears `RUNNING` and posts exactly one answer on every exit, a panic included.
-struct Guard {
-    hwnd: isize,
+struct OneAnswerOnEveryExit {
+    tray: isize,
     posted: bool,
 }
 
-impl Guard {
-    fn post(&mut self, a: Answer) {
+impl OneAnswerOnEveryExit {
+    fn post(&mut self, answer: Answer) {
         self.posted = true;
-        RUNNING.store(false, Ordering::SeqCst);
-        let (wp, lp) = pack(a);
-        if let Err(e) = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_UPDATE, wp, lp) } {
+        CHECK_OR_INSTALL_RUNNING.store(false, Ordering::SeqCst);
+        let (wp, lp) = pack(answer);
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        if let Err(e) = unsafe { PostMessageW(Some(HWND(self.tray as *mut _)), WM_UPDATE, wp, lp) } {
             warn!("update check: answer not passed to the tray: {e}");
         }
     }
 }
 
-impl Drop for Guard {
+impl Drop for OneAnswerOnEveryExit {
     fn drop(&mut self) {
         if !self.posted {
             self.post(Answer::Failed(Fail::Crashed));
@@ -223,15 +209,14 @@ impl Drop for Guard {
     }
 }
 
-/// The worker: logs every step's detail (AC-8), touches nothing but the log and its message.
-fn run() -> Answer {
+fn ask_github() -> Answer {
     let Some(ours) = ours() else {
         warn!("update check: this des-k's version {:?} is not X.Y.Z", env!("CARGO_PKG_VERSION"));
         return Answer::Failed(Fail::OurVersion);
     };
-    let got = fetch().and_then(|(status, loc)| {
-        info!("update check: GitHub answered HTTP {status}, Location {loc:?}");
-        redirect(status, loc.as_deref())
+    let got = status_and_location_of_latest().and_then(|(status, location)| {
+        info!("update check: GitHub answered HTTP {status}, Location {location:?}");
+        newest_from_redirect(status, location.as_deref())
     });
     match got {
         Ok(newest) => {
@@ -245,23 +230,22 @@ fn run() -> Answer {
     }
 }
 
-/// A WinHTTP handle closed on drop, so every path closes all three.
-pub(crate) struct Handle(pub(crate) *mut core::ffi::c_void);
+pub(crate) struct WinHttpHandle(pub(crate) *mut core::ffi::c_void);
 
-impl Handle {
-    pub(crate) fn new(h: *mut core::ffi::c_void, what: &str) -> Result<Handle, Fail> {
-        if h.is_null() { Err(fail(windows::core::Error::from_thread(), what)) } else { Ok(Handle(h)) }
+impl WinHttpHandle {
+    pub(crate) fn new(handle: *mut core::ffi::c_void, what: &str) -> Result<WinHttpHandle, Fail> {
+        if handle.is_null() { Err(fail_from_winhttp(windows::core::Error::from_thread(), what)) } else { Ok(WinHttpHandle(handle)) }
     }
 }
 
-impl Drop for Handle {
+impl Drop for WinHttpHandle {
     fn drop(&mut self) {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#processes-and-tokens
         unsafe { let _ = WinHttpCloseHandle(self.0); }
     }
 }
 
-/// A WinHTTP error into a `Fail`, its code into the log.
-pub(crate) fn fail(e: windows::core::Error, what: &str) -> Fail {
+pub(crate) fn fail_from_winhttp(e: windows::core::Error, what: &str) -> Fail {
     warn!("update check: {what} failed: {e}");
     let code = e.code().0 as u32 & 0xFFFF;
     match code {
@@ -276,67 +260,85 @@ pub(crate) fn fail(e: windows::core::Error, what: &str) -> Fail {
         | ERROR_WINHTTP_SECURE_FAILURE_PROXY
         | ERROR_WINHTTP_SECURE_INVALID_CA
         | ERROR_WINHTTP_SECURE_INVALID_CERT => Fail::Certificate,
-        // Name not resolved, cannot connect, and anything else.
         _ => Fail::NoConnection,
     }
 }
 
-/// The newest release, asked the way a tray check asks; for the live tests only.
 #[cfg(test)]
 pub(crate) fn newest() -> Result<Version, Fail> {
-    let (status, loc) = fetch()?;
-    redirect(status, loc.as_deref())
+    let (status, location) = status_and_location_of_latest()?;
+    newest_from_redirect(status, location.as_deref())
 }
 
-/// One GET with redirects off; the body is never read. The HTTP status and `Location`.
-fn fetch() -> Result<(u16, Option<String>), Fail> {
+struct LatestRequest {
+    request: WinHttpHandle,
+    _connection: WinHttpHandle,
+    _session: WinHttpHandle,
+}
+
+fn open_latest_request_with_redirects_off() -> Result<LatestRequest, Fail> {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#processes-and-tokens
     unsafe {
         let agent = HSTRING::from(format!("des-k/{}", env!("CARGO_PKG_VERSION")));
-        // Automatic proxy: Windows' and your own proxy settings, plus detection (8.1 and later).
-        let session = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0), "opening WinHTTP")?;
-        WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS).map_err(|e| fail(e, "setting timeouts"))?;
-        let connect = Handle::new(WinHttpConnect(session.0, HOST, INTERNET_DEFAULT_HTTPS_PORT, 0), "connecting")?;
-        let request = Handle::new(
-            WinHttpOpenRequest(connect.0, w!("GET"), LATEST, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE),
+        let session = WinHttpHandle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0), "opening WinHTTP")?;
+        WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS).map_err(|e| fail_from_winhttp(e, "setting timeouts"))?;
+        let connection = WinHttpHandle::new(WinHttpConnect(session.0, HOST, INTERNET_DEFAULT_HTTPS_PORT, 0), "connecting")?;
+        let request = WinHttpHandle::new(
+            WinHttpOpenRequest(connection.0, w!("GET"), LATEST_RELEASE_PATH, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE),
             "opening the request",
         )?;
         let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
-        WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never)).map_err(|e| fail(e, "turning redirects off"))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| fail(e, "sending the request"))?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| fail(e, "receiving the answer"))?;
-
-        let mut status = 0u32;
-        let mut len = size_of::<u32>() as u32;
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&raw mut status).cast()), &mut len, std::ptr::null_mut())
-            .map_err(|e| fail(e, "reading the status"))?;
-        let status = u16::try_from(status).unwrap_or(u16::MAX);
-
-        // First call asks the size in bytes, the second reads it.
-        let mut len = 0u32;
-        let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), None, &mut len, std::ptr::null_mut());
-        if len == 0 {
-            return Ok((status, None)); // no Location header
-        }
-        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-        let mut len = (buf.len() * 2) as u32;
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), Some(buf.as_mut_ptr().cast()), &mut len, std::ptr::null_mut())
-            .map_err(|e| fail(e, "reading Location"))?;
-        buf.truncate(len as usize / 2);
-        Ok((status, Some(String::from_utf16_lossy(&buf))))
+        WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never)).map_err(|e| fail_from_winhttp(e, "turning redirects off"))?;
+        Ok(LatestRequest { request, _connection: connection, _session: session })
     }
 }
 
+fn status_and_location_of_latest() -> Result<(u16, Option<String>), Fail> {
+    let latest = open_latest_request_with_redirects_off()?;
+    let request = &latest.request;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#processes-and-tokens
+    unsafe {
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| fail_from_winhttp(e, "sending the request"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| fail_from_winhttp(e, "receiving the answer"))?;
+    }
+    let status = status_code(request).map_err(|e| fail_from_winhttp(e, "reading the status"))?;
+    let status = u16::try_from(status).unwrap_or(u16::MAX);
+    Ok((status, location_header(request)?))
+}
+
+pub(crate) fn status_code(request: &WinHttpHandle) -> windows::core::Result<u32> {
+    let mut status = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#processes-and-tokens
+    unsafe { WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&raw mut status).cast()), &mut len, std::ptr::null_mut()) }?;
+    Ok(status)
+}
+
+fn location_header(request: &WinHttpHandle) -> Result<Option<String>, Fail> {
+    let mut size_in_bytes = 0u32;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#processes-and-tokens
+    let _ = unsafe { WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), None, &mut size_in_bytes, std::ptr::null_mut()) };
+    if size_in_bytes == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u16; (size_in_bytes as usize).div_ceil(2)];
+    let mut len = (buf.len() * 2) as u32;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#processes-and-tokens
+    unsafe { WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), Some(buf.as_mut_ptr().cast()), &mut len, std::ptr::null_mut()) }
+        .map_err(|e| fail_from_winhttp(e, "reading Location"))?;
+    buf.truncate(len as usize / 2);
+    Ok(Some(String::from_utf16_lossy(&buf)))
+}
+
 #[cfg(test)]
-#[allow(clippy::disallowed_macros)] // live_release prints what it checked (spec 0019 exception)
+#[allow(clippy::disallowed_macros)]
 mod tests {
     use super::*;
 
     const T: &str = "https://github.com/CanaanGM/des-k/releases/tag/";
 
     #[test]
-    fn location_names_only_this_repos_plain_tag() {
-        // Why: the version from this header becomes a balloon and a URL des-k opens; anything
-        // but an exact vX.Y.Z tag page of this repo must fail, not name a wrong release.
+    fn location_names_only_this_repos_plain_tag_since_its_version_becomes_a_balloon_and_a_url_des_k_opens() {
         assert_eq!(parse_location(&format!("{T}v0.3.1")), Ok(Version(0, 3, 1)));
         assert_eq!(parse_location(&format!("{T}v10.0.65535")), Ok(Version(10, 0, 65535)));
         for bad in ["v0.3", "0.3.1", "v0.3.1-rc1", "v0.3.1/", "v0.3.1?x", "v65536.0.0", "v0..1", "v+1.0.0"] {
@@ -349,31 +351,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_redirect_with_location_gives_a_version() {
-        // Why: GitHub's normal answer is a redirect; a 200 or an error page means the shape
-        // changed, and a proxy login has its own words.
-        assert_eq!(redirect(302, Some(&format!("{T}v1.2.3"))), Ok(Version(1, 2, 3)));
-        assert_eq!(redirect(301, Some(&format!("{T}v1.2.3"))), Ok(Version(1, 2, 3)));
-        assert_eq!(redirect(302, None), Err(Fail::Status(302)));
-        assert_eq!(redirect(200, Some(&format!("{T}v1.2.3"))), Err(Fail::Status(200)));
-        assert_eq!(redirect(407, None), Err(Fail::ProxyLogin));
-        assert_eq!(redirect(404, None), Err(Fail::Status(404)));
+    fn only_a_redirect_with_location_gives_a_version_since_a_200_or_an_error_page_means_github_changed() {
+        assert_eq!(newest_from_redirect(302, Some(&format!("{T}v1.2.3"))), Ok(Version(1, 2, 3)));
+        assert_eq!(newest_from_redirect(301, Some(&format!("{T}v1.2.3"))), Ok(Version(1, 2, 3)));
+        assert_eq!(newest_from_redirect(302, None), Err(Fail::Status(302)));
+        assert_eq!(newest_from_redirect(200, Some(&format!("{T}v1.2.3"))), Err(Fail::Status(200)));
+        assert_eq!(newest_from_redirect(407, None), Err(Fail::ProxyLogin));
+        assert_eq!(newest_from_redirect(404, None), Err(Fail::Status(404)));
     }
 
     #[test]
-    fn newer_compares_numbers_not_text() {
-        // Why: as text "0.10.0" sorts before "0.9.9", which would hide a real update.
+    fn newer_compares_numbers_not_text_since_as_text_0_10_0_sorts_before_0_9_9() {
         assert_eq!(answer(Version(0, 10, 0), Version(0, 9, 9)), Answer::Newer(Version(0, 10, 0)));
-        assert_eq!(answer(Version(0, 3, 0), Version(0, 3, 0)), Answer::Newest(Version(0, 3, 0)));
-        assert_eq!(answer(Version(0, 2, 9), Version(0, 3, 0)), Answer::Newest(Version(0, 2, 9)));
+        assert_eq!(answer(Version(0, 3, 0), Version(0, 3, 0)), Answer::UpToDate(Version(0, 3, 0)));
+        assert_eq!(answer(Version(0, 2, 9), Version(0, 3, 0)), Answer::UpToDate(Version(0, 2, 9)));
     }
 
     #[test]
-    fn every_answer_survives_the_message() {
-        // Why: the answer crosses threads only inside wParam and lParam; a lossy pack would
-        // show the wrong version or the wrong failure.
+    fn every_answer_survives_the_message_since_it_crosses_threads_only_in_wparam_and_lparam() {
         let big = Version(65535, 65535, 65535);
-        let mut all = vec![Answer::Newer(big), Answer::Newest(big), Answer::Newer(Version(0, 3, 1)), Answer::Newest(Version(0, 0, 0))];
+        let mut all = vec![Answer::Newer(big), Answer::UpToDate(big), Answer::Newer(Version(0, 3, 1)), Answer::UpToDate(Version(0, 0, 0))];
         for f in [
             Fail::NoConnection,
             Fail::Timeout,
@@ -396,23 +393,21 @@ mod tests {
     }
 
     #[test]
-    fn our_own_version_is_readable() {
-        // Why: a release whose version the check cannot read would answer every check with a failure.
+    fn our_own_version_is_readable_or_every_check_would_answer_with_a_failure() {
         assert!(ours().is_some());
     }
 
-    /// One real request to GitHub: `cargo test live -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn live_github_answers_with_a_tag() {
-        let (status, loc) = fetch().expect("fetch");
-        println!("HTTP {status}, Location {loc:?}");
-        let newest = redirect(status, loc.as_deref()).expect("a release tag");
+        let (status, location) = status_and_location_of_latest().expect("fetch");
+        println!("HTTP {status}, Location {location:?}");
+        let newest = newest_from_redirect(status, location.as_deref()).expect("a release tag");
         println!("newest {newest}, ours {:?} -> {:?}", ours(), answer(newest, ours().expect("ours")));
     }
 
     #[test]
-    fn the_page_is_built_from_the_numbers() {
-        assert_eq!(page(Version(1, 20, 3)), "https://github.com/CanaanGM/des-k/releases/tag/v1.20.3");
+    fn the_page_is_built_from_the_numbers_never_from_the_answers_text() {
+        assert_eq!(release_page(Version(1, 20, 3)), "https://github.com/CanaanGM/des-k/releases/tag/v1.20.3");
     }
 }

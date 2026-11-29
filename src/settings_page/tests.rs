@@ -1,11 +1,10 @@
-// The page's shared test helpers and the render test.
 use super::*;
 use crate::settings_page::cards::colors::{ACCENT, Hex, ws_index};
-use crate::settings_page::cards::names::Nm;
-use crate::settings_page::cards::wallpaper::wall_wanted;
-use crate::settings_page::picker::draw::{levels_of, place, room_of};
+use crate::settings_page::cards::names::NameRow;
+use crate::settings_page::cards::wallpaper::previews_wanted;
+use crate::settings_page::picker::draw::{keep_sets_widest_first, place, room_of};
 use super::menu::Menu;
-use super::picker::{Anchor, ColorPick, Geo, PICK_H, PICK_W, Stop, file_color};
+use super::picker::{Anchor, ColorPick, PICK_H, PICK_W, Stop, file_color};
 use super::recording::Prompt;
 use super::rows::Section;
 
@@ -13,8 +12,7 @@ pub(super) fn loaded(text: &str) -> &'static Settings {
     Box::leak(Box::new(settings::parse::parse_for_test(text).0))
 }
 
-/// An edit in words, since toml values don't compare: "at colors.ws2 = \"#DDB43D\"".
-pub(super) fn said(e: Option<Edit>) -> String {
+pub(super) fn edit_in_words(e: Option<Edit>) -> String {
     match e {
         Some(Edit::At(p, v)) => format!("at {} = {}", p.join("."), v.to_string().trim()),
         Some(Edit::Remove(p)) => format!("remove {}", p.join(".")),
@@ -23,15 +21,13 @@ pub(super) fn said(e: Option<Edit>) -> String {
     }
 }
 
-// The page tests that set settings::get() for every reader run one at a time.
-pub(crate) static SETTINGS: Mutex<()> = Mutex::new(());
+pub(crate) static ONE_SETTINGS_TEST_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
     RECT { left: l, top: t, right: r, bottom: b }
 }
 
-/// Two screens as the render states draw them: a laptop on workspace 1 and a DELL on 2.
-fn fake_pics() -> Pics {
+fn laptop_on_1_and_dell_on_2() -> Pics {
     let r = rect;
     Pics {
         screens: vec![
@@ -56,53 +52,43 @@ fn fake_pics() -> Pics {
             waiting: vec![],
             open: vec![],
         },
-        pad: Some(PadState { pad: true, enabled: true, rows: [PadRow::Nothing; 4], off: true, saved: true }),
+        pad: Some(PadState { touchpad_present: true, reading_enabled: true, rows: [PadRow::Nothing; 4], windows_gestures_off: true, values_saved: true }),
         back: None,
-        here: Some("DISPLAY2".into()),
-        apps: vec![],
-        wall_failed: false,
+        page_device: Some("DISPLAY2".into()),
+        open_apps: vec![],
+        wall_cant_draw: false,
         wall_problems: vec![],
         wall_now: BTreeMap::new(),
-        wall_counts: vec![],
+        wall_folder_counts: vec![],
     }
 }
 
-/// Apps with a window open, as the Apps render states show them: the three ruled ones
-/// running (Spotify isn't), and, unless `ruled_only`, three more for the Add menu.
 pub(super) fn fake_apps(w: &mut Win, ruled_only: bool) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
     let seen = |key: &str, name: &str, device: &str, ws: usize| crate::apps::Seen { key: key.into(), name: name.into(), icon, device: device.into(), ws };
-    w.pics.apps = vec![
+    w.pics.open_apps = vec![
         seen("slack.exe", "Slack", "DISPLAY2", 1),
         seen("olk.exe", "Outlook", "DISPLAY1", 0),
         seen("microsoft.windowscalculator_8wekyb3d8bbwe!app", "Calculator", "DISPLAY1", 0),
     ];
     if !ruled_only {
-        w.pics.apps.insert(1, seen("msedge.exe", "Microsoft Edge", "DISPLAY1", 0));
-        w.pics.apps.push(seen("windowsterminal.exe", "Terminal", "DISPLAY2", 1));
-        w.pics.apps.push(seen("code.exe", "Visual Studio Code", "DISPLAY2", 1));
+        w.pics.open_apps.insert(1, seen("msedge.exe", "Microsoft Edge", "DISPLAY1", 0));
+        w.pics.open_apps.push(seen("windowsterminal.exe", "Terminal", "DISPLAY2", 1));
+        w.pics.open_apps.push(seen("code.exe", "Visual Studio Code", "DISPLAY2", 1));
     }
 }
 
-/// A picture value, or none for "".
-pub(super) fn pic(name: &str) -> Pick {
+pub(super) fn picture_or_none(name: &str) -> Pick {
     if name.is_empty() { Pick::None } else { Pick::Picture(name.into()) }
 }
 
 pub(super) fn fake_win(theme: Theme, scale: f32) -> Win {
-    Win {
-        hwnd: HWND::default(), scale, theme, fonts: Fonts::new(scale), scroll: 0.0, height: 0.0, fixed: 0.0, tops: vec![], cards: vec![], hits: vec![],
-        focus: None, kb: true, hover: None, press: None, drag: None, vw: W, vh: H, error: None, rec: None, refused: None, prompt: None, menu: None,
-        pics: fake_pics(), edited: None, tree: Arc::new(Mutex::new(Node::default())),
-        hexes: vec![], own: None, screen: None, chooser: None, dragging: None, pick: None, geo: Geo::default(), ease: None, down_at: (0, 0), words: None,
-        names_screen: None, typed: None, unsaved: vec![], wall_screen: None, wall_files: vec![], wall_dirs: vec![], wall_top: 0, wall_waiting: false,
-    }
+    Win { last_input_was_a_key: true, pics: laptop_on_1_and_dell_on_2(), ..fresh_win(HWND::default(), scale, theme) }
 }
 
-/// Decoded stand ins for the Wallpaper card's previews: a gradient per picture, and a blue
-/// one for the screen's Windows wallpaper, as the approved design draws them.
-fn fake_wall(w: &Win) {
-    let Some((rect, size, files)) = wall_wanted(w, &settings::get()) else { return };
+fn fake_wall_previews(w: &Win) {
+    let Some((rect, size, files)) = previews_wanted(w, &settings::get()) else { return };
     let pic = |top: u32, bottom: u32| {
         let (pw, ph) = size;
         let px = (0..ph).flat_map(|y| std::iter::repeat_n(0xFF00_0000 | mix(top, bottom, y as f32 / (ph - 1).max(1) as f32), pw as usize)).collect();
@@ -110,7 +96,6 @@ fn fake_wall(w: &Win) {
     };
     crate::wallpaper::put_for_test(rect, None, size, pic(0x9CD0FF, 0x0B2C6B));
     for f in files {
-        // A slideshow's picture is "folder\name": colored by its name.
         let (a, b) = match f.rsplit('\\').next().unwrap_or_default() {
             "beach.jpg" => (0x7FD3F2, 0xF2DDA9),
             "forest.jpg" => (0x8FCBE6, 0x2F6B45),
@@ -123,35 +108,29 @@ fn fake_wall(w: &Win) {
     }
 }
 
-/// One layout pass of the page, measuring only, as `lay` does.
 pub(super) fn measure(win: &Win) -> Out {
-    unsafe {
-        let dc = GetDC(None);
-        let out = compose(&mut Canvas::new(dc, false, win.scale, painted(win), &win.fonts), win);
-        ReleaseDC(None, dc);
-        out
-    }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { GetDC(None) };
+    let out = compose(&mut Canvas::new(dc, false, win.scale, painted_theme(win), &win.fonts), win);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { ReleaseDC(None, dc) };
+    out
 }
 
 pub(super) fn take(win: &mut Win, out: Out) {
-    (win.hits, win.height, win.fixed, win.tops, win.geo) = (out.hits, out.height, out.fixed, out.tops, out.geo);
+    (win.hits, win.column_h, win.banners_h, win.section_tops, win.picker_anchors) = (out.hits, out.column_h, out.banners_h, out.section_tops, out.picker_anchors);
 }
 
-/// An open picker for `key`, showing `color` and holding it in the file.
-fn picking(key: &'static str, anchor: Anchor, color: u32) -> ColorPick {
+fn open_picker_holding(key: &'static str, anchor: Anchor, color: u32) -> ColorPick {
     let start = file_color(&settings::get(), key).unwrap_or(color);
     ColorPick {
-        key, from: None, anchor, before: None, start, file: color, color, hsv: ui::color::hsv_of(color, (0.0, 0.0, 0.0)), preview: None, written: None, failed: None,
-        saved: false, held_edit: None, placed: None, scroll0: 0.0, guard: None, focus: Stop::Ring, last_swatch: 0, drag: None, held: None,
+        key, swatch_to_refocus: None, anchor, file_raw_at_open: None, color_at_open: start, file_holds: color, color, hsv: ui::color::hsv_of(color, (0.0, 0.0, 0.0)), preview: None, write_in_flight: None, not_saved_because: None,
+        a_write_worked: false, held_edit: None, placed: None, scroll_at_open: 0.0, opening_click: None, focus: Stop::Ring, last_swatch: 0, dragging: None, held_arrow: None,
     }
 }
 
-/// Each render state, set up as the render test draws it: the settings, the scroll, an open
-/// menu, chooser or picker. `skip_picks` leaves the picker's states out.
 pub(super) fn each_state(skip_picks: bool, theme: Theme, scale: f32, f: &mut dyn FnMut(&str, &Win)) {
-    // Name, section to scroll to, what to set up.
     type Setup = fn(&mut Win);
-    // Spec 0023: names on every screen, and the laptop's own (renamed Left, Notes on 2, no name on 3).
     const NAMES: &str = "[names]
 ws1 = \"Mail\"
 ws2 = \"Code\"
@@ -162,7 +141,6 @@ ws2 = \"Notes\"
 ws3 = \"\"
 ";
     const DOWN_TO_NAMES: f32 = 380.0;
-    // Spec 0026: the Wallpaper card as approved in design r3, with a screen of its own.
     const WALL: &str = "[wallpaper]
 dim = 30
 ws1 = \"forest.jpg\"
@@ -173,7 +151,6 @@ ws2 = \"city.jpg\"
 ws4 = \"\"
 ";
     const DOWN_TO_WALL: f32 = 720.0;
-    // Spec 0028: the slideshow rows of design r3 (frames k to p).
     const SLIDES: &str = "[wallpaper]
 dim = 30
 ws1 = \"forest.jpg\"
@@ -185,23 +162,20 @@ ws4 = 5
 [wallpaper.screens.\"DEL-A0F5-1234\"]
 ws4 = \"trips\"
 ";
-    // What the backdrop shows now: each screen moves on its own.
-    fn slides(w: &mut Win) {
+    fn slideshows_now_each_screen_on_its_own(w: &mut Win) {
         for (id, beach) in [("internal", "beach\\beach.jpg"), ("DEL-A0F5-1234", "beach\\lake at dawn.PNG")] {
             w.pics.wall_now.insert((id.into(), 1), beach.into());
             w.pics.wall_now.insert((id.into(), 2), "dunes.jpg".into());
             w.pics.wall_now.insert((id.into(), 3), "city nights\\city.jpg".into());
         }
-        w.pics.wall_counts = vec![("beach".into(), 12), ("city nights".into(), 8), ("trips".into(), 0)];
+        w.pics.wall_folder_counts = vec![("beach".into(), 12), ("city nights".into(), 8), ("trips".into(), 0)];
     }
     const DIRS: [(&str, usize); 3] = [("beach", 12), ("city nights", 8), ("trips", 0)];
     const FILES: [&str; 5] = ["city.jpg", "desk.png", "dunes.jpg", "forest.jpg", "lake at dawn.PNG"];
-    // The DELL turned on its side, so its previews are tall.
-    fn portrait(w: &mut Win) {
+    fn dell_turned_on_its_side(w: &mut Win) {
         w.pics.view.present[1].full = RECT { left: 1440, top: 0, right: 2880, bottom: 2560 };
         w.wall_screen = Some("DEL-A0F5-1234".into());
     }
-    // Spec 0027: four rules, as the approved design shows them.
     const APPS: &str = "[names]
 ws1 = \"Mail\"
 ws2 = \"Code\"
@@ -212,7 +186,6 @@ ws3 = \"Research\"
 \"microsoft.windowscalculator_8wekyb3d8bbwe!app\" = { workspace = 4 }
 \"spotify.exe\" = { workspace = 2 }
 ";
-    // Spec 0041: a rule, then an app left alone that runs and one that doesn't.
     const APPS_ALONE: &str = "[apps]
 \"slack.exe\" = { workspace = 3 }
 \"code.exe\" = \"alone\"
@@ -231,38 +204,38 @@ ws3 = \"Research\"
         }),
         ("wallpaper-slides", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(SLIDES);
-            slides(w);
+            slideshows_now_each_screen_on_its_own(w);
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-slides-end", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(SLIDES);
-            slides(w);
+            slideshows_now_each_screen_on_its_own(w);
             w.focus = Some(Ctl::Stepper("wallpaper.interval"));
             w.scroll = DOWN_TO_WALL + 330.0;
         }),
         ("wallpaper-slides-folders", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(SLIDES);
-            slides(w);
+            slideshows_now_each_screen_on_its_own(w);
             w.wall_files = FILES.map(String::from).to_vec();
             w.wall_dirs = DIRS.map(|(f, n)| (f.to_string(), n)).to_vec();
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-slides-tick", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(SLIDES);
-            slides(w);
+            slideshows_now_each_screen_on_its_own(w);
             w.wall_files = FILES.map(String::from).to_vec();
             w.wall_dirs = DIRS.map(|(f, n)| (f.to_string(), n)).to_vec();
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-slides-screen", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(SLIDES);
-            slides(w);
-            portrait(w);
+            slideshows_now_each_screen_on_its_own(w);
+            dell_turned_on_its_side(w);
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-slides-gone", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(SLIDES);
-            slides(w);
+            slideshows_now_each_screen_on_its_own(w);
             w.pics.view.waiting = vec![crate::ws::views::Waiting { id: "LG-2".into(), name: "LG 27UL850".into(), windows_name: "LG 27UL850".into(), windows: vec![] }];
             w.wall_screen = Some("LG-2".into());
             w.scroll = DOWN_TO_WALL;
@@ -289,7 +262,7 @@ ws3 = 10
         }),
         ("wallpaper-screen", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(WALL);
-            portrait(w);
+            dell_turned_on_its_side(w);
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-menu", Some(Section::Workspaces), |w| {
@@ -299,7 +272,7 @@ ws3 = 10
         }),
         ("wallpaper-menu-screen", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(WALL);
-            portrait(w);
+            dell_turned_on_its_side(w);
             w.wall_files = FILES.map(String::from).to_vec();
             w.scroll = DOWN_TO_WALL;
         }),
@@ -308,7 +281,7 @@ ws3 = 10
             settings::store::use_for_test(WALL);
             let many = ["alps.jpg", "aurora.png", "beach 2.jpg", "canyon.jpg", "city.jpg", "desk.png", "dunes.jpg", "fjord.jpg", "forest.jpg", "glacier.png", "harbor.jpg", "lake at dawn.PNG", "meadow.jpg", "moon.png"];
             w.wall_files = many.map(String::from).to_vec();
-            w.wall_top = 3;
+            w.wall_menu_top = 3;
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-cant-show", Some(Section::Workspaces), |w| {
@@ -318,7 +291,7 @@ ws3 = 10
         }),
         ("wallpaper-cant-draw", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(WALL);
-            w.pics.wall_failed = true;
+            w.pics.wall_cant_draw = true;
             w.scroll = DOWN_TO_WALL;
         }),
         ("wallpaper-fit", Some(Section::Workspaces), |w| {
@@ -347,8 +320,8 @@ ws2 = \"desk.png\"
         ("apps-add-many", Some(Section::Apps), |w| {
             settings::store::use_for_test(APPS);
             fake_apps(w, false);
-            let more: Vec<crate::apps::Seen> = (1..=27).map(|i| crate::apps::Seen { key: format!("app{i}.exe"), name: format!("App number {i}"), ..w.pics.apps[1].clone() }).collect();
-            w.pics.apps.extend(more);
+            let more: Vec<crate::apps::Seen> = (1..=27).map(|i| crate::apps::Seen { key: format!("app{i}.exe"), name: format!("App number {i}"), ..w.pics.open_apps[1].clone() }).collect();
+            w.pics.open_apps.extend(more);
         }),
         ("apps", Some(Section::Apps), |w| {
             settings::store::use_for_test(APPS);
@@ -383,7 +356,6 @@ ws2 = \"desk.png\"
             w.pics.view.waiting = vec![crate::ws::views::Waiting { id: "LG-2".into(), name: "LG 27UL850".into(), windows_name: "LG 27UL850".into(), windows: vec![] }];
         }),
         ("apps-empty", Some(Section::Apps), |w| fake_apps(w, false)),
-        // Spec 0041 AC-11: rows left alone, one running and one not, with the menu open on one.
         ("apps-alone", Some(Section::Apps), |w| {
             settings::store::use_for_test(APPS_ALONE);
             fake_apps(w, false);
@@ -396,8 +368,8 @@ ws2 = \"desk.png\"
         ("colors-own", Some(Section::Colors), |w| {
             settings::store::use_for_test("[colors]\naccent = \"#E0457B\"\nws2 = \"#FFF4B0\"\nws3 = \"blue\"\n");
             w.focus = Some(Ctl::Hex(ACCENT));
-            w.hexes = vec![Hex { key: ACCENT, digits: "2E8B5".into(), caret: 5, anchor: 5, line: None }];
-            w.own = Some(0x2E8B57);
+            w.unsaved_hexes = vec![Hex { key: ACCENT, digits: "2E8B5".into(), caret: 5, anchor: 5, warning: None }];
+            w.own_accent = Some(0x2E8B57);
         }),
         ("place", Some(Section::Indicator), |w| {
             settings::store::use_for_test("[indicator]\nspot = \"top-right\"\n");
@@ -406,7 +378,7 @@ ws2 = \"desk.png\"
         }),
         ("place-screen", Some(Section::Indicator), |w| {
             settings::store::use_for_test("[indicator]\nspot = \"top-right\"\n[indicator.screens.\"DEL-A0F5-1234\"]\nspot = \"custom\"\nx = 70\ny = 120\n");
-            w.screen = Some("DEL-A0F5-1234".into());
+            w.place_screen = Some("DEL-A0F5-1234".into());
             w.scroll = 470.0;
         }),
         ("top", None, |_| {}),
@@ -417,7 +389,7 @@ ws2 = \"desk.png\"
         ("clash", Some(Section::Shortcuts), |w| {
             let held = vec!["Win".to_string(), "Tab".to_string()];
             let sub = "“Open overview” uses it. Move it here and “Open overview” loses this key. Cancel changes nothing.".into();
-            w.prompt = Some(Prompt { key: "shortcuts.finder", held, title: "Win Tab is already in use".into(), sub, edit: Edit::Gestures(vec![]) });
+            w.prompt = Some(Prompt { under_row: "shortcuts.finder", clashing_caps: held, title: "Win Tab is already in use".into(), sub, edit: Edit::Gestures(vec![]) });
             w.focus = Some(Ctl::Cancel("shortcuts.finder"));
             w.scroll = 300.0;
         }),
@@ -433,67 +405,63 @@ ws2 = \"desk.png\"
         ("overview", Some(Section::Overview), |w| w.focus = Some(Ctl::Stepper("overview.fade_ms"))),
         ("motion", Some(Section::Motion), |w| w.focus = Some(Ctl::Toggle("fastest"))),
         ("touchpad", Some(Section::Touchpad), |_| {}),
-        // The color picker (spec 0021): the tile and picture cues, then the card in its states.
         ("tile-hover", None, |w| {
             w.hover = Some(Ctl::WsTile(1, 2));
-            w.kb = false;
+            w.last_input_was_a_key = false;
         }),
         ("overview-slots", Some(Section::Overview), |w| {
             settings::store::use_for_test("workspaces = 3\n");
             w.hover = Some(Ctl::ShowTile(0, 1));
-            w.kb = false;
+            w.last_input_was_a_key = false;
         }),
         ("pick-tile", None, |w| {
-            w.pick = Some(picking("colors.ws2", Anchor::Tile("DISPLAY2".into(), 1), 0xDDB43C));
-            w.kb = false;
+            w.pick = Some(open_picker_holding("colors.ws2", Anchor::Tile("DISPLAY2".into(), 1), 0xDDB43C));
+            w.last_input_was_a_key = false;
         }),
         ("pick-swatch", Some(Section::Colors), |w| {
-            // Workspace 3 moved to workspace 1's blue: the header shows start and now, and the duplicate line says so.
-            let mut p = picking("colors.ws3", Anchor::Swatch("colors.ws3"), 0x79A4F3);
-            (p.focus, p.from) = (Stop::Swatches(0), Some(Ctl::Swatch("colors.ws3")));
+            let mut p = open_picker_holding("colors.ws3", Anchor::Swatch("colors.ws3"), 0x79A4F3);
+            (p.focus, p.swatch_to_refocus) = (Stop::Swatches(0), Some(Ctl::Swatch("colors.ws3")));
             w.pick = Some(p);
             w.focus = Some(Ctl::Swatch("colors.ws3"));
         }),
         ("pick-close", Some(Section::Colors), |w| {
-            let mut p = picking("colors.ws3", Anchor::Swatch("colors.ws3"), 0x7AA5F2);
+            let mut p = open_picker_holding("colors.ws3", Anchor::Swatch("colors.ws3"), 0x7AA5F2);
             p.focus = Stop::Square;
             w.pick = Some(p);
         }),
         ("pick-accent", Some(Section::Colors), |w| {
             settings::store::use_for_test("[colors]\naccent = \"#E0457B\"\n");
-            let mut p = picking(ACCENT, Anchor::Swatch(ACCENT), 0x2E8B57);
+            let mut p = open_picker_holding(ACCENT, Anchor::Swatch(ACCENT), 0x2E8B57);
             p.focus = Stop::Done;
             w.pick = Some(p);
         }),
         ("pick-failed", Some(Section::Colors), |w| {
-            let mut p = picking("colors.ws2", Anchor::Swatch("colors.ws2"), 0xDDB43C);
-            (p.failed, p.focus) = (Some("os error 32".into()), Stop::Cancel);
+            let mut p = open_picker_holding("colors.ws2", Anchor::Swatch("colors.ws2"), 0xDDB43C);
+            (p.not_saved_because, p.focus) = (Some("os error 32".into()), Stop::Cancel);
             w.pick = Some(p);
         }),
         ("pick-notes", None, |w| {
-            // Both notes in the smallest window: the card opens over them, beside the tiles.
-            w.vh = MIN_H;
-            w.error = Some(("Workspace 4 color".into(), "os error 32".into()));
-            w.edited = Some(("14:02".into(), vec!["Indicator stays: 550 → 800 ms".into()]));
-            w.pick = Some(picking("colors.ws1", Anchor::Tile("DISPLAY1".into(), 0), 0x79A4F3));
-            w.kb = false;
+            w.client_h = CLIENT_MIN_H;
+            w.failed_save = Some(("Workspace 4 color".into(), "os error 32".into()));
+            w.hand_edit_banner = Some(("14:02".into(), vec!["Indicator stays: 550 → 800 ms".into()]));
+            w.pick = Some(open_picker_holding("colors.ws1", Anchor::Tile("DISPLAY1".into(), 0), 0x79A4F3));
+            w.last_input_was_a_key = false;
         }),
         ("pick-ring", None, |w| {
-            let mut p = picking("colors.ws4", Anchor::Tile("DISPLAY2".into(), 3), 0x2E8B57);
+            let mut p = open_picker_holding("colors.ws4", Anchor::Tile("DISPLAY2".into(), 3), 0x2E8B57);
             p.focus = Stop::Ring;
             w.pick = Some(p);
         }),
         ("pick-preset", None, |w| {
-            let mut p = picking("colors.ws2", Anchor::Tile("DISPLAY2".into(), 1), 0x92BF4F);
+            let mut p = open_picker_holding("colors.ws2", Anchor::Tile("DISPLAY2".into(), 1), 0x92BF4F);
             (p.focus, p.last_swatch) = (Stop::Swatches(10), 10);
             w.pick = Some(p);
             w.hover = Some(Ctl::Preset(4));
         }),
         ("pick-overview", Some(Section::Overview), |w| {
-            w.pick = Some(picking("colors.ws2", Anchor::Show("DISPLAY1".into(), 1), 0xDDB43C));
-            w.kb = false;
+            w.pick = Some(open_picker_holding("colors.ws2", Anchor::Show("DISPLAY1".into(), 1), 0xDDB43C));
+            w.last_input_was_a_key = false;
         }),
-        // Spec 0023: the Names card in each of its states, then the Indicator's.
         ("names", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(NAMES);
             w.scroll = DOWN_TO_NAMES;
@@ -508,29 +476,29 @@ ws2 = \"desk.png\"
         ("names-follow", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(NAMES);
             w.pics.view.present[0].name = "Left".into();
-            (w.names_screen, w.focus) = (Some("internal".into()), Some(Ctl::Name(Nm::Ws(0))));
+            (w.names_screen, w.focus) = (Some("internal".into()), Some(Ctl::Name(NameRow::Ws(0))));
             w.scroll = DOWN_TO_NAMES;
         }),
         ("names-own-emptied", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(NAMES);
             w.pics.view.present[0].name = "Left".into();
-            (w.names_screen, w.focus, w.typed) = (Some("internal".into()), Some(Ctl::Name(Nm::Ws(1))), Some(String::new()));
+            (w.names_screen, w.focus, w.typed_name) = (Some("internal".into()), Some(Ctl::Name(NameRow::Ws(1))), Some(String::new()));
             w.scroll = DOWN_TO_NAMES;
         }),
         ("names-all-emptied", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(NAMES);
-            (w.focus, w.typed) = (Some(Ctl::Name(Nm::Ws(0))), Some(String::new()));
+            (w.focus, w.typed_name) = (Some(Ctl::Name(NameRow::Ws(0))), Some(String::new()));
             w.scroll = DOWN_TO_NAMES;
         }),
         ("names-typing", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(NAMES);
-            (w.focus, w.typed) = (Some(Ctl::Name(Nm::Ws(2))), Some("Ideas 💡".into()));
+            (w.focus, w.typed_name) = (Some(Ctl::Name(NameRow::Ws(2))), Some("Ideas 💡".into()));
             w.scroll = DOWN_TO_NAMES;
         }),
         ("names-failed", Some(Section::Workspaces), |w| {
             settings::store::use_for_test(NAMES);
-            w.unsaved = vec![(None, Nm::Ws(1), "Codex".into())];
-            w.error = Some(("Workspace 2 name".into(), "os error 32".into()));
+            w.unsaved_names = vec![(None, NameRow::Ws(1), "Codex".into())];
+            w.failed_save = Some(("Workspace 2 name".into(), "os error 32".into()));
             w.scroll = DOWN_TO_NAMES;
         }),
         ("names-one", Some(Section::Workspaces), |w| {
@@ -586,17 +554,17 @@ enabled = false
         let mut win = fake_win(theme, scale);
         settings::store::use_for_test("");
         setup(&mut win);
-        fake_wall(&win);
+        fake_wall_previews(&win);
         let out = measure(&win);
-        if let Some(top) = out.tops.iter().find(|(s, _)| *s == *sec).map(|(_, t)| *t) {
-            win.scroll = (top - 8.0 + win.scroll).clamp(0.0, (out.height - (win.vh - out.fixed)).max(0.0));
+        if let Some(top) = out.section_tops.iter().find(|(s, _)| *s == *sec).map(|(_, t)| *t) {
+            win.scroll = (top - 8.0 + win.scroll).clamp(0.0, (out.column_h - (win.client_h - out.banners_h)).max(0.0));
         }
         let out = measure(&win);
         take(&mut win, out);
         if *sname == "menu"
             && let Some(at) = win.hits.iter().find(|h| h.ctl == Ctl::Picker(2)).map(|h| h.at)
         {
-            win.menu = Some(Menu { row: 2, times: 1, family: None, at, focus: 0 });
+            win.menu = Some(Menu { row: 2, times: 1, digit_family: None, picker_at: at, focus: 0 });
         }
         if *sname == "names-menu"
             && let Some(at) = win.hits.iter().find(|h| h.ctl == Ctl::NameScreens).map(|h| h.at)
@@ -621,9 +589,8 @@ enabled = false
         {
             win.chooser = Some((from, at, focus));
         }
-        // An open picker: placed as on open, the page scrolled at once, the preview in place.
-        if let Some((anchor, levels, beside)) = win.pick.as_ref().and_then(|p| levels_of(&p.anchor, &win.geo).map(|(a, l)| (a, l, !matches!(p.anchor, Anchor::Swatch(_))))) {
-            let (at, d) = place(&room_of(&win), &levels, anchor, beside, (PICK_W, PICK_H), true);
+        if let Some((anchor, keep_sets, beside)) = win.pick.as_ref().and_then(|p| keep_sets_widest_first(&p.anchor, &win.picker_anchors).map(|(a, l)| (a, l, !matches!(p.anchor, Anchor::Swatch(_))))) {
+            let (at, d) = place(&room_of(&win), &keep_sets, anchor, beside, (PICK_W, PICK_H), true);
             win.scroll += d;
             let p = win.pick.as_mut().unwrap();
             p.placed = Some(at);
@@ -636,41 +603,35 @@ enabled = false
     }
 }
 
-// Not a check that can fail: draws the page in the design's states into
-// target/settings/*.png, to compare by eye with the approved captures (AC-1). Run with
-// `cargo test render_settings -- --ignored`.
 #[test]
 #[ignore]
 fn render_settings() {
     assert!(ui::canvas::gdiplus());
-    let _one = SETTINGS.lock();
+    let _one = ONE_SETTINGS_TEST_AT_A_TIME.lock();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("settings");
     std::fs::create_dir_all(&dir).unwrap();
     let night_sky = ui::high_contrast([0x000000, 0xFFFFFF, 0x8EE3F0, 0x263B50, 0xA6A6A6]);
     let runs: Vec<(&str, Theme, f32)> = vec![("light", ui::LIGHT, 1.0), ("dark", ui::DARK, 1.0), ("hc", night_sky, 1.0), ("light-150", ui::LIGHT, 1.5), ("rose", ui::tests::rose(true), 1.0), ("rose-dark", ui::tests::rose(false), 1.0)];
     for (tname, theme, scale) in &runs {
-        // The picker opens in neither high contrast nor (for brevity) the rose accent.
-        each_state(theme.hc || tname.starts_with("rose"), *theme, *scale, &mut |sname, win| {
-            let (pw, ph) = ((W * scale).round() as i32, (win.vh * scale).round() as i32);
-            let t = painted(win);
+        let picker_states_left_out = theme.hc || tname.starts_with("rose");
+        each_state(picker_states_left_out, *theme, *scale, &mut |sname, win| {
+            let (pw, ph) = ((CLIENT_W * scale).round() as i32, (win.client_h * scale).round() as i32);
+            let t = painted_theme(win);
             ui::tests::save_png(pw, ph, &dir.join(format!("{sname}-{tname}.png")), |dc| {
                 let mut c = Canvas::new(dc, true, *scale, t, &win.fonts);
-                c.boxed((0.0, 0.0, W + 1.0, win.vh + 1.0), 0.0, t.b.bg, None);
+                c.boxed((0.0, 0.0, CLIENT_W + 1.0, win.client_h + 1.0), 0.0, t.b.bg, None);
                 compose(&mut c, win);
             });
         });
     }
 }
 
-// The click areas and what Narrator reads in every render state, kept from before the controls
-// merge so the merge can't change them (spec 0035 AC-7). Run by hand, as the PNGs are:
-// `cargo test snapshot -- --ignored`.
 #[test]
 #[ignore]
 fn snapshot_settings() {
     use std::fmt::Write;
     assert!(ui::canvas::gdiplus());
-    let _one = SETTINGS.lock();
+    let _one = ONE_SETTINGS_TEST_AT_A_TIME.lock();
     let night_sky = ui::high_contrast([0x000000, 0xFFFFFF, 0x8EE3F0, 0x263B50, 0xA6A6A6]);
     let mut got = String::new();
     for (tname, theme) in [("light", ui::LIGHT), ("hc", night_sky)] {
@@ -678,10 +639,10 @@ fn snapshot_settings() {
             let out = measure(win);
             let _ = writeln!(got, "== {sname} {tname}");
             for h in &out.hits {
-                let _ = writeln!(got, "hit {:?} {} {}", h.ctl, h.group, crate::snapshot::bx(h.at));
+                let _ = writeln!(got, "hit {:?} {} {}", h.ctl, h.group, crate::snapshot::dip_box_to_a_tenth(h.at));
             }
-            for (ctl, n) in &out.said {
-                let _ = writeln!(got, "say {ctl:?} {}", crate::snapshot::node(n));
+            for (ctl, n) in &out.narrator_reads {
+                let _ = writeln!(got, "say {ctl:?} {}", crate::snapshot::what_narrator_hears(n));
             }
         });
     }
