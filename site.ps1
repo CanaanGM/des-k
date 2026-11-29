@@ -1,5 +1,5 @@
 # Builds and checks des-k's public docs. The site pages are built from site-src/, never edited by hand.
-#   pwsh -File site.ps1 build      writes site/index.html and site/how-it-works.html from site-src/
+#   pwsh -File site.ps1 build      writes site/index.html, how-it-works.html and code.html from site-src/
 #   pwsh -File site.ps1 check      fails on a stale page, a broken #link, a dash or a private reference;
 #                                  warns on long sentences, long paragraphs and a long README
 #   pwsh -File site.ps1 pictures   copies the render tests' PNGs from target/ into site/img/
@@ -14,7 +14,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 
 # Each source in site-src/ and the page it builds in site/.
-$pages = [ordered]@{ 'guide.html' = 'index.html'; 'how-it-works.html' = 'how-it-works.html' }
+$pages = [ordered]@{ 'guide.html' = 'index.html'; 'how-it-works.html' = 'how-it-works.html'; 'code.html' = 'code.html' }
 $keys = 'eyebrow', 'headline', 'lede', 'pills', 'status', 'updated', 'related', 'link',
         'seo_title', 'description', 'og_type', 'og_title', 'og_description', 'footnote'
 $statuses = @{ reviewed = 'sage', 'Reviewed'; draft = 'amber', 'Draft' }
