@@ -1,127 +1,133 @@
-// The fonts des-k's windows draw with: each F's face, size and weight, made once per scale,
-// and the checks for Segoe UI Variable and Segoe Fluent Icons.
 use super::*;
 
-/// The fonts, as `F as usize` indexes.
 #[derive(Clone, Copy)]
 pub(crate) enum F {
     Body,
     Bold,
     Small,
     SmallBold,
-    Title,  // the settings page's headings
-    Mono,   // setting names as the file spells them
-    Number,    // the indicator's workspace number
-    Icon,      // Segoe Fluent Icons
-    IconSmall, // a 12 px icon, like the finder's pin chip
-    Heading,   // a window's 24 px title, like Shortcut hints'
-    IconTiny,  // a 10 px icon: an arrow on a key cap
-    TinyBold,  // a small screen's number in the tray menu's map
-    Code,      // the settings page's hex boxes: Cascadia Mono 14 (spec 0020)
+    Title,
+    Mono,
+    Number,
+    Icon,
+    IconSmall,
+    Heading,
+    IconTiny,
+    TinyBold,
+    Code,
 }
 
-/// Per F: face (0 text, 1 display, 2 mono, 3 icons), size in dip, weight: 400 or 600 only
-/// (spec 0017 AC-3).
-const FACES: [(u8, f32, i32); 13] = [
-    (0, 14.0, 400),
-    (0, 14.0, 600),
-    (0, 12.0, 400),
-    (0, 12.0, 600),
-    (1, 20.0, 600),
-    (2, 12.0, 400),
-    (1, 36.0, 600),
-    (3, 16.0, 400),
-    (3, 12.0, 400),
-    (1, 24.0, 600),
-    (3, 10.0, 400),
-    (0, 10.0, 600),
-    (4, 14.0, 400),
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    Text,
+    Display,
+    Mono,
+    Icons,
+    Code,
+}
+
+const REGULAR: i32 = 400;
+const SEMIBOLD: i32 = 600;
+
+const FACES: [(Face, f32, i32); 13] = [
+    (Face::Text, 14.0, REGULAR),
+    (Face::Text, 14.0, SEMIBOLD),
+    (Face::Text, 12.0, REGULAR),
+    (Face::Text, 12.0, SEMIBOLD),
+    (Face::Display, 20.0, SEMIBOLD),
+    (Face::Mono, 12.0, REGULAR),
+    (Face::Display, 36.0, SEMIBOLD),
+    (Face::Icons, 16.0, REGULAR),
+    (Face::Icons, 12.0, REGULAR),
+    (Face::Display, 24.0, SEMIBOLD),
+    (Face::Icons, 10.0, REGULAR),
+    (Face::Text, 10.0, SEMIBOLD),
+    (Face::Code, 14.0, REGULAR),
 ];
 
-/// Every F at one scale, and the widths of text measured in each; deleted when dropped.
-pub(crate) struct Fonts([HFONT; FACES.len()], pub(super) [RefCell<HashMap<String, i32>>; FACES.len()]);
-
-thread_local! {
-    static VARIABLE: Cell<Option<bool>> = const { Cell::new(None) };
-    static FLUENT: Cell<Option<bool>> = const { Cell::new(None) };
-    static SHARED: RefCell<HashMap<u32, Rc<Fonts>>> = RefCell::new(HashMap::new());
+pub(crate) struct Fonts {
+    handles: [HFONT; FACES.len()],
+    pub(super) widths_px: [RefCell<HashMap<String, i32>>; FACES.len()],
 }
 
-/// Every F at `scale`, made once per scale and kept for des-k's life, so a screen that opens
-/// often never makes its fonts again.
+thread_local! {
+    static HAS_SEGOE_UI_VARIABLE: Cell<Option<bool>> = const { Cell::new(None) };
+    static HAS_SEGOE_FLUENT_ICONS: Cell<Option<bool>> = const { Cell::new(None) };
+    static FONTS_BY_SCALE: RefCell<HashMap<u32, Rc<Fonts>>> = RefCell::new(HashMap::new());
+}
+
 pub(crate) fn fonts(scale: f32) -> Rc<Fonts> {
     let key = (scale * 100.0).round() as u32;
-    SHARED.with_borrow_mut(|m| m.entry(key).or_insert_with(|| Rc::new(Fonts::new(scale))).clone())
+    FONTS_BY_SCALE.with_borrow_mut(|by_scale| by_scale.entry(key).or_insert_with(|| Rc::new(Fonts::new(scale))).clone())
+}
+
+fn family(face: Face, variable: bool) -> &'static str {
+    match (variable, face) {
+        (_, Face::Mono) => "Consolas",
+        (_, Face::Code) => "Cascadia Mono",
+        (_, Face::Icons) if has_segoe_fluent_icons() => "Segoe Fluent Icons",
+        (_, Face::Icons) => "Segoe MDL2 Assets",
+
+        (true, Face::Display) => "Segoe UI Variable Display",
+        (true, _) => "Segoe UI Variable Text",
+        (false, _) => "Segoe UI",
+    }
 }
 
 impl Fonts {
     pub(crate) fn new(scale: f32) -> Fonts {
-        let variable = variable();
-        let fonts = FACES.map(|(kind, size, weight)| {
-            let face = match (variable, kind) {
-                (_, 2) => "Consolas",
-                (_, 4) => "Cascadia Mono",
-                (_, 3) if fluent() => "Segoe Fluent Icons",
-                (_, 3) => "Segoe MDL2 Assets", // the same codes
-
-                (true, 1) => "Segoe UI Variable Display",
-                (true, _) => "Segoe UI Variable Text",
-                (false, _) => "Segoe UI",
-            };
-            // GDI fakes a 600 weight from the regular face (heavier and wider); the real
-            // semibold is its own family.
-            let face = if weight == 600 { format!("{face} Semibold") } else { face.to_string() };
-            // Icons are thin lines: ClearType gives them colored fringes, so they get grey smoothing.
-            let quality = if kind == 3 { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
-            font_with(PCWSTR(HSTRING::from(face).as_ptr()), size * scale, weight, quality)
+        let variable = has_segoe_ui_variable();
+        let handles = FACES.map(|(face, size, weight)| {
+            let family = family(face, variable);
+            let family = if weight == SEMIBOLD { format!("{family} Semibold") } else { family.to_string() };
+            let quality = if face == Face::Icons { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
+            font_with(PCWSTR(HSTRING::from(family).as_ptr()), size * scale, weight, quality)
         });
-        Fonts(fonts, std::array::from_fn(|_| RefCell::default()))
+        Fonts { handles, widths_px: std::array::from_fn(|_| RefCell::default()) }
     }
 
     pub(crate) fn get(&self, f: F) -> HFONT {
-        self.0[f as usize]
+        self.handles[f as usize]
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in self.0 {
-            unsafe { let _ = DeleteObject(f.into()); }
+        for font in self.handles {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+            unsafe { let _ = DeleteObject(font.into()); }
         }
     }
 }
 
-/// Whether Segoe UI Variable is installed. A missing face is silently swapped for another
-/// font: check once, and use plain Segoe UI then.
-pub(crate) fn variable() -> bool {
-    VARIABLE.get().unwrap_or_else(|| {
-        let has = has_face(w!("Segoe UI Variable Text"));
+pub(crate) fn has_segoe_ui_variable() -> bool {
+    HAS_SEGOE_UI_VARIABLE.get().unwrap_or_else(|| {
+        let has = installed(w!("Segoe UI Variable Text"));
         if !has {
             warn!("fonts: Segoe UI Variable is not installed, des-k uses Segoe UI");
         }
-        VARIABLE.set(Some(has));
+        HAS_SEGOE_UI_VARIABLE.set(Some(has));
         has
     })
 }
 
-/// Whether Segoe Fluent Icons is installed, checked once like `variable`.
-fn fluent() -> bool {
-    FLUENT.get().unwrap_or_else(|| {
-        let has = has_face(w!("Segoe Fluent Icons"));
+fn has_segoe_fluent_icons() -> bool {
+    HAS_SEGOE_FLUENT_ICONS.get().unwrap_or_else(|| {
+        let has = installed(w!("Segoe Fluent Icons"));
         if !has {
             warn!("fonts: Segoe Fluent Icons is not installed, des-k uses Segoe MDL2 Assets");
         }
-        FLUENT.set(Some(has));
+        HAS_SEGOE_FLUENT_ICONS.set(Some(has));
         has
     })
 }
 
-/// A font `px` pixels tall; the caller deletes it.
 pub(crate) fn font(face: PCWSTR, px: f32, weight: i32) -> HFONT {
     font_with(face, px, weight, CLEARTYPE_QUALITY)
 }
 
 fn font_with(face: PCWSTR, px: f32, weight: i32, quality: FONT_QUALITY) -> HFONT {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     unsafe {
         CreateFontW(
             -(px.round() as i32),
@@ -142,16 +148,17 @@ fn font_with(face: PCWSTR, px: f32, weight: i32, quality: FONT_QUALITY) -> HFONT
     }
 }
 
-fn has_face(face: PCWSTR) -> bool {
-    let f = font(face, 14.0, 400);
+fn installed(face: PCWSTR) -> bool {
+    let font = font(face, 14.0, 400);
     let mut name = [0u16; 64];
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     unsafe {
-        let dc = GetDC(None);
-        let old = SelectObject(dc, f.into());
-        let n = GetTextFaceW(dc, Some(&mut name)).max(1) as usize - 1;
-        SelectObject(dc, old);
-        ReleaseDC(None, dc);
-        let _ = DeleteObject(f.into());
-        name[..n] == *face.as_wide()
+        let screen = GetDC(None);
+        let old = SelectObject(screen, font.into());
+        let length = GetTextFaceW(screen, Some(&mut name)).max(1) as usize - 1;
+        SelectObject(screen, old);
+        ReleaseDC(None, screen);
+        let _ = DeleteObject(font.into());
+        name[..length] == *face.as_wide()
     }
 }

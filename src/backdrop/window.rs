@@ -1,135 +1,161 @@
-// The windows behind the desktop icons, one per screen inside the desktop layer: finding that
-// layer and attaching, placing each window, showing its picture, and the fades between.
 use super::*;
-use super::paint::{PAINTS, Paint};
+use super::paint::{PAINTS_BY_WINDOW, Paint};
+
+const NOT_PLACED: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+const MAKE_THE_LAYER_BEHIND_ICONS: u32 = 0x052C;
+const CLEAR: u8 = 0;
+const OPAQUE: u8 = 255;
 
 pub(super) struct Screen {
     pub(super) hwnd: HWND,
-    rect: RECT,                    // where it was last placed, in screen pixels
-    pub(super) fade: Option<(Fade, Instant)>, // a fade under way, and when it started
+    placed_at_px: RECT,
+    pub(super) fade: Option<(Fade, Instant)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Fade {
-    Cross, // from one picture to another, painted blended
-    In,    // from your wallpaper: the window's alpha rises
-    Out,   // to your wallpaper: the window's alpha falls, then it hides
+    Crossfade,
+    InFromWallpaper,
+    OutToWallpaper,
 }
 
-/// A decoded picture in a memory DC of its own, kept selected for its life, so a paint, a
-/// fade step and the dim layer are each one GDI call.
 pub(super) struct Dib {
     pub(super) dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    pub(super) w: i32,
-    pub(super) h: i32,
+    bitmap: HBITMAP,
+    bitmap_it_replaced: HGDIOBJ,
+    pub(super) width: i32,
+    pub(super) height: i32,
 }
 
 impl Dib {
-    pub(super) fn new(p: &Picture) -> Option<Dib> {
+    pub(super) fn new(picture: &Picture) -> Option<Dib> {
+        let rows_top_down = -picture.h;
         let header = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: p.w,
-            biHeight: -p.h, // top down
+            biWidth: picture.w,
+            biHeight: rows_top_down,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
             ..Default::default()
         };
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() {
-                return None;
-            }
-            let mut bits = std::ptr::null_mut();
-            let made = CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: header, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0);
-            let Some(bmp) = made.ok().filter(|_| !bits.is_null()) else {
-                let _ = DeleteDC(dc);
-                return None;
-            };
-            std::ptr::copy_nonoverlapping(p.px.as_ptr(), bits.cast::<u32>(), p.px.len().min((p.w * p.h) as usize));
-            let old = SelectObject(dc, bmp.into());
-            Some(Dib { dc, bmp, old, w: p.w, h: p.h })
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return None;
         }
+        let mut bits = std::ptr::null_mut();
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+        let made = unsafe { CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: header, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let Some(bitmap) = made.ok().filter(|_| !bits.is_null()) else {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+            unsafe { let _ = DeleteDC(dc); }
+            return None;
+        };
+        let pixels_that_fit = picture.px.len().min((picture.w * picture.h) as usize);
+        // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
+        unsafe { std::ptr::copy_nonoverlapping(picture.px.as_ptr(), bits.cast::<u32>(), pixels_that_fit) };
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+        let bitmap_it_replaced = unsafe { SelectObject(dc, bitmap.into()) };
+        Some(Dib { dc, bitmap, bitmap_it_replaced, width: picture.w, height: picture.h })
     }
 }
 
 impl Drop for Dib {
     fn drop(&mut self) {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
         unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp.into());
+            SelectObject(self.dc, self.bitmap_it_replaced);
+            let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
     }
 }
 
-/// A debug build only switch for trying AC-12: while a file named `backdrop-fail` sits beside
-/// the exe, the layer behind the icons counts as gone and is never found.
 #[cfg(debug_assertions)]
-fn fail_switch() -> bool {
+fn debug_fail_switch_is_on() -> bool {
     std::env::current_exe().is_ok_and(|exe| exe.with_file_name("backdrop-fail").exists())
 }
 
 #[cfg(not(debug_assertions))]
-fn fail_switch() -> bool {
+fn debug_fail_switch_is_on() -> bool {
     false
 }
 
-/// The desktop layer behind the icons (24H2 and later): `Progman`'s own `WorkerW` child, which
-/// Progman makes on message 0x052C.
-fn layer(progman: HWND) -> Result<HWND, &'static str> {
-    let sent = unsafe { SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(1), SMTO_NORMAL, 1000, None) };
-    if sent.0 == 0 {
+fn layer_behind_icons(desktop: HWND) -> Result<HWND, &'static str> {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    let answered = unsafe { SendMessageTimeoutW(desktop, MAKE_THE_LAYER_BEHIND_ICONS, WPARAM(0xD), LPARAM(1), SMTO_NORMAL, 1000, None) };
+    if answered.0 == 0 {
         return Err("the desktop did not answer");
     }
-    if fail_switch() {
+    if debug_fail_switch_is_on() {
         return Err("the debug switch backdrop-fail is on");
     }
-    unsafe { FindWindowExW(Some(progman), None, w!("WorkerW"), None) }.map_err(|_| "no layer behind the icons")
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { FindWindowExW(Some(desktop), None, w!("WorkerW"), None) }.map_err(|_| "no layer behind the icons")
+}
+
+fn is_window(window: HWND) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { IsWindow(Some(window)) }.as_bool()
+}
+
+fn make_layered_child(layer: HWND) -> Result<HWND, String> {
+    let layered_since_the_desktop_has_no_surface = WS_EX_NOPARENTNOTIFY | WS_EX_LAYERED;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let instance = unsafe { GetModuleHandleW(None) }.ok();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    let hwnd = unsafe { CreateWindowExW(layered_since_the_desktop_has_no_surface, CLASS, w!(""), WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, 0, 0, Some(layer), None, instance.map(Into::into), None) }
+        .map_err(|e| format!("Windows refused a window behind the desktop icons ({e})"))?;
+    set_alpha(hwnd, OPAQUE);
+    Ok(hwnd)
+}
+
+fn rect_in_layer(rect: RECT, layer: HWND) -> (i32, i32, i32, i32) {
+    let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { MapWindowPoints(None, Some(layer), &mut corners) };
+    let [top_left, bottom_right] = corners;
+    (top_left.x, top_left.y, bottom_right.x - top_left.x, bottom_right.y - top_left.y)
 }
 
 impl Backdrop {
-    /// Places the windows again; a window Windows refuses means attaching again.
-    pub(super) fn refit(&mut self) {
-        if self.worker.is_some() && let Err(why) = self.fit() {
+    pub(super) fn place_again_or_detach(&mut self) {
+        if self.layer.is_some() && let Err(why) = self.place_one_window_per_screen() {
             warn!("backdrop: {why}, attaching again");
             self.detach();
         }
     }
 
-    /// Destroys every window; with the layer gone they may already be.
     pub(super) fn detach(&mut self) {
-        for s in self.screens.drain(..) {
-            unsafe { let _ = DestroyWindow(s.hwnd); }
+        for screen in self.screens.drain(..) {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+            unsafe { let _ = DestroyWindow(screen.hwnd); }
         }
-        PAINTS.with_borrow_mut(HashMap::clear);
-        self.worker = None;
+        PAINTS_BY_WINDOW.with_borrow_mut(HashMap::clear);
+        self.layer = None;
     }
 
-    pub(super) fn retry(&mut self) {
-        if self.status != Status::Off && self.worker.is_none() {
+    pub(super) fn attach_now_unless_off(&mut self) {
+        if self.status != Status::NoPictureAnywhere && self.layer.is_none() {
             self.attach(true);
-            self.show();
+            self.show_pictures();
         }
     }
 
-    pub(super) fn check(&mut self) {
-        if self.status == Status::Off {
+    pub(super) fn check_each_second(&mut self) {
+        if self.status == Status::NoPictureAnywhere {
             return;
         }
-        if self.restamp(true) {
+        if self.restamp_all() {
             self.queue_decode();
         }
-        self.slides();
-        let alive = |h: HWND| unsafe { IsWindow(Some(h)) }.as_bool();
-        if let Some(w) = self.worker {
-            if alive(w) && self.screens.iter().all(|s| alive(s.hwnd)) && !fail_switch() {
-                // The layer moves with the virtual screen's corner (a screen left of the main
-                // one went away), and Windows may move it after des-k saw the screens change.
-                self.refit();
-                self.show();
+        self.tick_slideshows();
+        if let Some(layer) = self.layer {
+            if self.layer_and_windows_alive(layer) {
+                self.place_again_or_detach();
+                self.show_pictures();
                 return;
             }
             info!("backdrop: the desktop layer went away (explorer restarted?), attaching again");
@@ -137,224 +163,260 @@ impl Backdrop {
             self.set_status(Status::Attaching);
         }
         self.attach(false);
-        self.show();
+        self.show_pictures();
     }
 
-    /// One try at the layer behind the icons (AC-11, AC-12). No desktop at all is explorer
-    /// starting or restarting: it only waits. A desktop with no usable layer for
-    /// `ATTACH_GRACE` is a failure; then it tries every 5 s, or at once when explorer restarts
-    /// (`now`) or the desktop window changes.
-    pub(super) fn attach(&mut self, now: bool) {
-        let Ok(progman) = (unsafe { FindWindowW(w!("Progman"), None) }) else {
-            if !self.waiting {
-                info!("backdrop: waiting for the desktop (explorer is starting)");
-                self.waiting = true;
-            }
-            self.progman = None;
-            self.stuck_since = None;
+    fn layer_and_windows_alive(&self, layer: HWND) -> bool {
+        is_window(layer) && self.screens.iter().all(|screen| is_window(screen.hwnd)) && !debug_fail_switch_is_on()
+    }
+
+    pub(super) fn attach(&mut self, even_while_failed: bool) {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        let Ok(desktop) = (unsafe { FindWindowW(w!("Progman"), None) }) else {
+            self.wait_for_the_desktop();
             return;
         };
-        self.waiting = false;
-        let at = Instant::now();
-        let same = self.progman == Some(progman);
-        if self.status == Status::Failed && same && !now && self.last_try.is_some_and(|t| at - t < FAILED_RETRY) {
+        self.said_waiting_for_desktop = false;
+        let now = Instant::now();
+        let same_desktop = self.desktop == Some(desktop);
+        if self.status == Status::NoLayer && same_desktop && !even_while_failed && self.last_attach_try.is_some_and(|tried| now - tried < RETRY_WHILE_FAILED_EVERY) {
             return;
         }
-        if !same {
-            self.progman = Some(progman);
-            self.stuck_since = None;
+        if !same_desktop {
+            self.desktop = Some(desktop);
+            self.layer_missing_since = None;
         }
-        self.last_try = Some(at);
-        let got = layer(progman).map_err(str::to_string).and_then(|worker| {
-            self.worker = Some(worker);
-            self.fit().map(|()| worker)
+        self.last_attach_try = Some(now);
+        let attached = layer_behind_icons(desktop).map_err(str::to_string).and_then(|layer| {
+            self.layer = Some(layer);
+            self.place_one_window_per_screen().map(|()| layer)
         });
-        match got {
-            Ok(_) => {
-                if self.status == Status::Failed {
-                    info!("backdrop: drawing behind the desktop icons again");
-                } else {
-                    info!("backdrop: attached behind the desktop icons");
-                }
-                self.set_status(Status::Shown);
-                self.stuck_since = None;
-                self.read_back();
-            }
-            Err(why) => {
-                self.detach();
-                let since = *self.stuck_since.get_or_insert(at);
-                if self.status != Status::Failed && at - since >= ATTACH_GRACE {
-                    self.set_status(Status::Failed);
-                    error!("backdrop: can't draw behind the desktop icons ({why}), every screen shows your Windows wallpaper; trying again every 5 s");
-                }
-            }
+        match attached {
+            Ok(_) => self.attached(),
+            Err(why) => self.attach_failed(&why, now),
         }
     }
 
-    /// One window per wanted screen inside the layer, each at its screen's place.
-    fn fit(&mut self) -> Result<(), String> {
-        let worker = self.worker.ok_or("not attached")?;
-        while self.screens.len() > self.want.len() {
-            let s = self.screens.pop().expect("longer than want");
-            PAINTS.with_borrow_mut(|p| p.remove(&(s.hwnd.0 as isize)));
-            unsafe { let _ = DestroyWindow(s.hwnd); }
+    fn wait_for_the_desktop(&mut self) {
+        if !self.said_waiting_for_desktop {
+            info!("backdrop: waiting for the desktop (explorer is starting)");
+            self.said_waiting_for_desktop = true;
         }
-        while self.screens.len() < self.want.len() {
-            // Always layered: Progman has no redirection surface (WS_EX_NOREDIRECTIONBITMAP, seen
-            // 2026-11-21 on 25H2), so a plain child inside it shows nothing; a layered one gets
-            // its own. It shows nothing until its alpha is set.
-            let ex = WS_EX_NOPARENTNOTIFY | WS_EX_LAYERED;
-            let inst = unsafe { GetModuleHandleW(None) }.ok();
-            let hwnd = unsafe { CreateWindowExW(ex, CLASS, w!(""), WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, 0, 0, Some(worker), None, inst.map(Into::into), None) }
-                .map_err(|e| format!("Windows refused a window behind the desktop icons ({e})"))?;
-            unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA); }
-            self.screens.push(Screen { hwnd, rect: RECT::default(), fade: None });
+        self.desktop = None;
+        self.layer_missing_since = None;
+    }
+
+    fn attached(&mut self) {
+        if self.status == Status::NoLayer {
+            info!("backdrop: drawing behind the desktop icons again");
+        } else {
+            info!("backdrop: attached behind the desktop icons");
         }
-        let mut origin = [POINT::default()];
-        unsafe { MapWindowPoints(Some(worker), None, &mut origin) };
-        let moved = origin[0] != self.origin;
-        self.origin = origin[0];
-        for (s, w) in self.screens.iter_mut().zip(&self.want) {
-            if s.rect == w.rect && !moved {
-                continue;
-            }
-            // The virtual screen can start at negative coordinates; the WorkerW's client starts at 0.
-            let mut pts = [POINT { x: w.rect.left, y: w.rect.top }, POINT { x: w.rect.right, y: w.rect.bottom }];
-            unsafe { MapWindowPoints(None, Some(worker), &mut pts) };
-            let (x, y, cx, cy) = (pts[0].x, pts[0].y, pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-            match unsafe { SetWindowPos(s.hwnd, None, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOZORDER) } {
-                Ok(()) => s.rect = w.rect,
-                Err(e) => {
-                    s.rect = RECT::default(); // hidden by show, and placed again at the next check
-                    warn!("backdrop: a screen's window not placed ({e})");
-                }
-            }
+        self.set_status(Status::Shown);
+        self.layer_missing_since = None;
+        self.read_bar_color();
+    }
+
+    fn attach_failed(&mut self, why: &str, now: Instant) {
+        self.detach();
+        let since = *self.layer_missing_since.get_or_insert(now);
+        if self.status != Status::NoLayer && now - since >= NO_LAYER_COUNTS_AS_FAILED_AFTER {
+            self.set_status(Status::NoLayer);
+            error!("backdrop: can't draw behind the desktop icons ({why}), every screen shows your Windows wallpaper; trying again every 5 s");
+        }
+    }
+
+    fn place_one_window_per_screen(&mut self) -> Result<(), String> {
+        let layer = self.layer.ok_or("not attached")?;
+        self.drop_windows_past_the_wants();
+        self.make_windows_up_to_the_wants(layer)?;
+        self.place_windows(layer);
+        Ok(())
+    }
+
+    fn drop_windows_past_the_wants(&mut self) {
+        while self.screens.len() > self.wants.len() {
+            let screen = self.screens.pop().expect("longer than want");
+            PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.remove(&(screen.hwnd.0 as isize)));
+            // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+            unsafe { let _ = DestroyWindow(screen.hwnd); }
+        }
+    }
+
+    fn make_windows_up_to_the_wants(&mut self, layer: HWND) -> Result<(), String> {
+        while self.screens.len() < self.wants.len() {
+            let hwnd = make_layered_child(layer)?;
+            self.screens.push(Screen { hwnd, placed_at_px: NOT_PLACED, fade: None });
         }
         Ok(())
     }
 
-    /// Each window shows its screen's shown workspace's picture once it is decoded, else hides,
-    /// so your wallpaper shows (AC-3, AC-7). Painted now, so it lands with the switch (AC-4), or
-    /// faded over 150 ms with `transition = "fade"`.
-    pub(super) fn show(&mut self) {
-        let pics: Vec<Option<Rc<Dib>>> = self.want.iter().map(|w| self.file_of(w, w.shown).and_then(|f| self.pictures.get(&(f.clone(), size(&w.rect)))).map(|(_, p)| p.clone())).collect();
-        let stepped = std::mem::take(&mut self.stepped);
-        for ((s, w), pic) in self.screens.iter_mut().zip(&self.want).zip(pics) {
-            let id = s.hwnd.0 as isize;
-            let pic = pic.filter(|_| s.rect == w.rect);
-            // What the window ends on once any fade under way is done; the same lets it run.
-            let out = s.fade.is_some_and(|(f, _)| f == Fade::Out);
-            let ends = PAINTS.with_borrow(|p| p.get(&id).map(|p| p.pic.clone())).filter(|_| !out);
-            let same = match (&ends, &pic) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if same {
+    fn place_windows(&mut self, layer: HWND) {
+        let mut origin = [POINT::default()];
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+        unsafe { MapWindowPoints(Some(layer), None, &mut origin) };
+        let moved = origin[0] != self.layer_origin_px;
+        self.layer_origin_px = origin[0];
+        for (screen, want) in self.screens.iter_mut().zip(&self.wants) {
+            if screen.placed_at_px == want.screen_rect_px && !moved {
                 continue;
             }
-            finish(s);
-            let now = PAINTS.with_borrow(|p| p.get(&id).map(|p| p.pic.clone()));
-            // A slideshow's change always crossfades, whatever transition says (spec 0028 AC-6).
-            let fade = if stepped.contains(&id) { !self.look.fastest } else { self.look.fade };
-            let start = Some(Instant::now());
-            unsafe {
-                match (now, pic) {
-                    (Some(old), Some(new)) => {
-                        PAINTS.with_borrow_mut(|m| m.insert(id, Paint { pic: new, from: fade.then_some(old), alpha: if fade { 0 } else { 255 } }));
-                        s.fade = start.filter(|_| fade).map(|t| (Fade::Cross, t));
-                        let _ = InvalidateRect(Some(s.hwnd), None, false);
-                        let _ = UpdateWindow(s.hwnd);
-                    }
-                    (None, Some(new)) => {
-                        PAINTS.with_borrow_mut(|m| m.insert(id, Paint { pic: new, from: None, alpha: 255 }));
-                        if fade {
-                            // Clear before it shows, so no frame flashes at full strength.
-                            let _ = SetLayeredWindowAttributes(s.hwnd, COLORREF(0), 0, LWA_ALPHA);
-                            s.fade = start.map(|t| (Fade::In, t));
-                        }
-                        let _ = InvalidateRect(Some(s.hwnd), None, false);
-                        let _ = ShowWindow(s.hwnd, SW_SHOWNA);
-                        let _ = UpdateWindow(s.hwnd);
-                    }
-                    (Some(_), None) if fade => s.fade = start.map(|t| (Fade::Out, t)),
-                    (Some(_), None) => {
-                        PAINTS.with_borrow_mut(|m| m.remove(&id));
-                        let _ = ShowWindow(s.hwnd, SW_HIDE);
-                    }
-                    (None, None) => {}
+            let (x, y, width, height) = rect_in_layer(want.screen_rect_px, layer);
+            // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+            match unsafe { SetWindowPos(screen.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER) } {
+                Ok(()) => screen.placed_at_px = want.screen_rect_px,
+                Err(error) => {
+                    screen.placed_at_px = NOT_PLACED;
+                    warn!("backdrop: a screen's window not placed ({error})");
                 }
             }
-        }
-        if self.ticker == 0 && self.screens.iter().any(|s| s.fade.is_some()) {
-            self.ticker = unsafe { SetTimer(None, 0, FADE_TICK, None) };
         }
     }
 
-    /// One step of every fade under way; the timer stops with the last one.
-    pub(super) fn tick(&mut self) {
-        for s in &mut self.screens {
-            let Some((f, start)) = s.fade else { continue };
-            let t = start.elapsed().as_secs_f32() / FADE.as_secs_f32();
-            if t >= 1.0 {
-                finish(s);
+    fn decoded_shown_picture(&self, want: &Want) -> Option<Rc<Dib>> {
+        self.picture_shown_on(want, want.shown_ws).and_then(|file| self.pictures.get(&(file.clone(), size_px(&want.screen_rect_px)))).map(|(_, picture)| picture.clone())
+    }
+
+    pub(super) fn show_pictures(&mut self) {
+        let pictures: Vec<Option<Rc<Dib>>> = self.wants.iter().map(|want| self.decoded_shown_picture(want)).collect();
+        let next_change_is_a_slide = std::mem::take(&mut self.next_change_is_a_slide);
+        let look = self.look;
+        for ((screen, want), picture) in self.screens.iter_mut().zip(&self.wants).zip(pictures) {
+            let id = screen.hwnd.0 as isize;
+            let picture = picture.filter(|_| screen.placed_at_px == want.screen_rect_px);
+            if same_picture(&ends_on(screen), &picture) {
                 continue;
             }
-            let a = (t * 255.0) as u8;
-            unsafe {
-                match f {
-                    Fade::Cross => {
-                        PAINTS.with_borrow_mut(|m| m.get_mut(&(s.hwnd.0 as isize)).map(|p| p.alpha = a));
-                        let _ = InvalidateRect(Some(s.hwnd), None, false);
-                        let _ = UpdateWindow(s.hwnd);
-                    }
-                    Fade::In => {
-                        let _ = SetLayeredWindowAttributes(s.hwnd, COLORREF(0), a, LWA_ALPHA);
-                    }
-                    Fade::Out => {
-                        let _ = SetLayeredWindowAttributes(s.hwnd, COLORREF(0), 255 - a, LWA_ALPHA);
-                    }
-                }
-            }
+            end_fade_now(screen);
+            let fades = if next_change_is_a_slide.contains(&id) { !look.fastest } else { look.fade_on_switch };
+            change_picture(screen, picture, fades);
         }
-        if self.screens.iter().all(|s| s.fade.is_none()) {
-            unsafe { let _ = KillTimer(None, self.ticker); }
-            self.ticker = 0;
+        if self.fade_timer == 0 && self.screens.iter().any(|screen| screen.fade.is_some()) {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+            self.fade_timer = unsafe { SetTimer(None, 0, FADE_STEP_MS, None) };
         }
     }
 
-    /// Paints every window showing a picture again: the dim changed.
-    pub(super) fn repaint(&self) {
-        for s in &self.screens {
-            if PAINTS.with_borrow(|p| p.contains_key(&(s.hwnd.0 as isize))) {
-                unsafe {
-                    let _ = InvalidateRect(Some(s.hwnd), None, false);
-                    let _ = UpdateWindow(s.hwnd);
+    pub(super) fn step_fades(&mut self) {
+        for screen in &mut self.screens {
+            let Some((fade, started)) = screen.fade else { continue };
+            let done = started.elapsed().as_secs_f32() / FADE_LENGTH.as_secs_f32();
+            if done >= 1.0 {
+                end_fade_now(screen);
+                continue;
+            }
+            let alpha = (done * 255.0) as u8;
+            match fade {
+                Fade::Crossfade => {
+                    PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.get_mut(&(screen.hwnd.0 as isize)).map(|paint| paint.picture_alpha = alpha));
+                    paint_now(screen.hwnd);
                 }
+                Fade::InFromWallpaper => set_alpha(screen.hwnd, alpha),
+                Fade::OutToWallpaper => set_alpha(screen.hwnd, 255 - alpha),
+            }
+        }
+        if self.screens.iter().all(|screen| screen.fade.is_none()) {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+            unsafe { let _ = KillTimer(None, self.fade_timer); }
+            self.fade_timer = 0;
+        }
+    }
+
+    pub(super) fn repaint_pictures(&self) {
+        for screen in &self.screens {
+            if PAINTS_BY_WINDOW.with_borrow(|paints| paints.contains_key(&(screen.hwnd.0 as isize))) {
+                paint_now(screen.hwnd);
             }
         }
     }
 }
 
-/// Ends `s`'s fade under way at once, as it would end.
-fn finish(s: &mut Screen) {
-    let Some((f, _)) = s.fade.take() else { return };
-    let id = s.hwnd.0 as isize;
-    unsafe {
-        match f {
-            Fade::Cross => {
-                PAINTS.with_borrow_mut(|m| m.get_mut(&id).map(|p| (p.from, p.alpha) = (None, 255)));
-                let _ = InvalidateRect(Some(s.hwnd), None, false);
-                let _ = UpdateWindow(s.hwnd);
+fn ends_on(screen: &Screen) -> Option<Rc<Dib>> {
+    let fading_out = screen.fade.is_some_and(|(fade, _)| fade == Fade::OutToWallpaper);
+    PAINTS_BY_WINDOW.with_borrow(|paints| paints.get(&(screen.hwnd.0 as isize)).map(|paint| paint.picture.clone())).filter(|_| !fading_out)
+}
+
+fn same_picture(one: &Option<Rc<Dib>>, other: &Option<Rc<Dib>>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => Rc::ptr_eq(one, other),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn change_picture(screen: &mut Screen, picture: Option<Rc<Dib>>, fades: bool) {
+    let id = screen.hwnd.0 as isize;
+    let painted = PAINTS_BY_WINDOW.with_borrow(|paints| paints.get(&id).map(|paint| paint.picture.clone()));
+    let started = Some(Instant::now());
+    match (painted, picture) {
+        (Some(old), Some(new)) => {
+            PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.insert(id, Paint { picture: new, crossfading_from: fades.then_some(old), picture_alpha: if fades { 0 } else { 255 } }));
+            screen.fade = started.filter(|_| fades).map(|at| (Fade::Crossfade, at));
+            paint_now(screen.hwnd);
+        }
+        (None, Some(new)) => {
+            PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.insert(id, Paint { picture: new, crossfading_from: None, picture_alpha: 255 }));
+            if fades {
+                set_alpha(screen.hwnd, CLEAR);
+                screen.fade = started.map(|at| (Fade::InFromWallpaper, at));
             }
-            Fade::In => {
-                let _ = SetLayeredWindowAttributes(s.hwnd, COLORREF(0), 255, LWA_ALPHA);
-            }
-            Fade::Out => {
-                let _ = ShowWindow(s.hwnd, SW_HIDE);
-                let _ = SetLayeredWindowAttributes(s.hwnd, COLORREF(0), 255, LWA_ALPHA);
-                PAINTS.with_borrow_mut(|m| m.remove(&id));
-            }
+            invalidate(screen.hwnd);
+            show_without_activating(screen.hwnd);
+            update(screen.hwnd);
+        }
+        (Some(_), None) if fades => screen.fade = started.map(|at| (Fade::OutToWallpaper, at)),
+        (Some(_), None) => {
+            PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.remove(&id));
+            hide(screen.hwnd);
+        }
+        (None, None) => {}
+    }
+}
+
+fn end_fade_now(screen: &mut Screen) {
+    let Some((fade, _)) = screen.fade.take() else { return };
+    let id = screen.hwnd.0 as isize;
+    match fade {
+        Fade::Crossfade => {
+            PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.get_mut(&id).map(|paint| (paint.crossfading_from, paint.picture_alpha) = (None, 255)));
+            paint_now(screen.hwnd);
+        }
+        Fade::InFromWallpaper => set_alpha(screen.hwnd, OPAQUE),
+        Fade::OutToWallpaper => {
+            hide(screen.hwnd);
+            set_alpha(screen.hwnd, OPAQUE);
+            PAINTS_BY_WINDOW.with_borrow_mut(|paints| paints.remove(&id));
         }
     }
+}
+
+fn invalidate(hwnd: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn update(hwnd: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = UpdateWindow(hwnd); }
+}
+
+fn paint_now(hwnd: HWND) {
+    invalidate(hwnd);
+    update(hwnd);
+}
+
+fn set_alpha(hwnd: HWND, alpha: u8) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA); }
+}
+
+fn show_without_activating(hwnd: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = ShowWindow(hwnd, SW_SHOWNA); }
+}
+
+fn hide(hwnd: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
 }

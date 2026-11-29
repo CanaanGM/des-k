@@ -1,9 +1,3 @@
-// Tray icon near the clock: shows des-k is running, opens des-k's own menu (tray_menu.rs, spec
-// 0017) with Shortcut hints, Settings, Open log, Check for updates (spec 0015), Pause (spec 0039)
-// and Quit, and
-// runs what you pick there, an update install too (spec 0018). Warns once when hiding windows stopped working. Lives on the main
-// thread (its messages come through main's loop), adds itself again whenever explorer
-// restarts, and has des-k hide its windows again then.
 use crate::tray_menu::{self, Check, Id, Menu, Quit};
 use crate::install::{self, InstallFail, Msg, Outcome, Phase};
 use crate::update::{self, Answer, Version};
@@ -22,8 +16,9 @@ use windows::Win32::{
         Input::KeyboardAndMouse::GetDoubleClickTime,
         Shell::{
             CSIDL_DESKTOP, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
-            NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-            NOTIFYICONIDENTIFIER, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+            NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICON_VERSION_4,
+            NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows, Shell_NotifyIconGetRect,
+            Shell_NotifyIconW,
         },
         WindowsAndMessaging::*,
     },
@@ -31,131 +26,130 @@ use windows::Win32::{
 use windows::core::{BOOL, BSTR, Interface, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("des-k-tray");
-/// Window message (not a thread message): the shell's callback for clicks on the icon. Its
-/// own id all the same: main's loop matches thread messages by id alone, and normal programs
-/// may post this one to the admin des-k (spec 0008).
 const WM_TRAY: u32 = WM_APP + 11;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+const TIP_SHOWN_UNDER_VERSION_4: NOTIFY_ICON_DATA_FLAGS = NOTIFY_ICON_DATA_FLAGS(NIF_TIP.0 | NIF_SHOWTIP.0);
+
+type HeldBalloon = (String, String, bool);
 
 thread_local! {
     static WND: Cell<Option<HWND>> = const { Cell::new(None) };
     static ICON: Cell<Option<HICON>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    static BROKEN: Cell<bool> = const { Cell::new(false) }; // warned that hiding does not work
-    /// The tooltip while that warning shows, built once with it (spec 0030 AC-7).
-    static BROKEN_TIP: RefCell<String> = const { RefCell::new(String::new()) };
-    /// An update check the warning's click started: its answer shows over the warning (AC-7).
-    static ASKED: Cell<bool> = const { Cell::new(false) };
-    static WAITING: Cell<bool> = const { Cell::new(false) }; // no taskbar yet, said so once
-    /// What a click on the current balloon does, if anything.
-    static BALLOON: RefCell<Option<Click>> = const { RefCell::new(None) };
-    /// A balloon asked for before the taskbar was there (title, text, warning): the icon it
-    /// needs comes with TaskbarCreated, and the balloon with it. At logon a start that came up
-    /// paused lost its balloon this way (spec 0039 AC-5, found 2026-11-26).
-    static HELD: RefCell<Option<(String, String, bool)>> = const { RefCell::new(None) };
-    /// An update answer while the broken warning shows (spec 0015 AC-9, spec 0017 AC-TRY-7):
-    /// the menu's update item says it instead of a balloon, until the next check. A newer
-    /// release is always kept, so the item offers it after the balloon is gone (spec 0018 AC-1).
-    static ANSWER: Cell<Option<Answer>> = const { Cell::new(None) };
-    /// The icon's last mouse or key event (mouse moves aside), and the last one that opened
-    /// or closed the menu with its time (AC-TRY-8).
-    static PREV: Cell<u32> = const { Cell::new(0) };
-    static TOGGLED: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static HIDING_WARNING_SHOWN: Cell<bool> = const { Cell::new(false) };
+    static HIDING_WARNING_TIP: RefCell<String> = const { RefCell::new(String::new()) };
+    static NEXT_ANSWER_SHOWS_OVER_THE_WARNING: Cell<bool> = const { Cell::new(false) };
+    static WAITING_FOR_THE_TASKBAR: Cell<bool> = const { Cell::new(false) };
+    static BALLOON_CLICK: RefCell<Option<Click>> = const { RefCell::new(None) };
+    static BALLOON_HELD_FOR_THE_ICON: RefCell<Option<HeldBalloon>> = const { RefCell::new(None) };
+    static ANSWER_THE_MENU_ITEM_SAYS: Cell<Option<Answer>> = const { Cell::new(None) };
+    static LAST_ICON_EVENT_BUT_MOUSE_MOVES: Cell<u32> = const { Cell::new(0) };
+    static LAST_MENU_TOGGLE_EVENT_AND_TIME: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
 
 const TIP: &str = "des-k";
 const PAUSED_TIP: &str = "des-k · paused";
 
-/// The tooltip: the warning's while it shows, else whether des-k is paused (spec 0039 AC-5).
 fn tip() -> String {
     match () {
-        _ if BROKEN.get() => BROKEN_TIP.with_borrow(Clone::clone),
+        _ if HIDING_WARNING_SHOWN.get() => HIDING_WARNING_TIP.with_borrow(Clone::clone),
         _ if crate::ws::pause::paused() => PAUSED_TIP.to_string(),
         _ => TIP.to_string(),
     }
 }
 
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            // Version 4: the event is lParam's low word, the icon's point is in wParam.
-            WM_TRAY => {
-                let event = (lp.0 & 0xFFFF) as u32;
-                match event {
-                    NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
-                        let at = POINT { x: (wp.0 & 0xFFFF) as i16 as i32, y: (wp.0 >> 16 & 0xFFFF) as i16 as i32 };
-                        clicked(hwnd, event, at);
-                    }
-                    NIN_BALLOONUSERCLICK => match BALLOON.take() {
-                        Some(Click::Open(what)) => open(Path::new(&what)),
-                        Some(Click::Install(v)) => install::start(hwnd, v),
-                        Some(Click::Check) => {
-                            ANSWER.set(None);
-                            ASKED.set(true);
-                            update::check(hwnd);
-                        }
-                        Some(Click::Resume) => crate::ws::pause::resume(),
-                        None => {}
-                    },
-                    _ => {}
-                }
-                if event != WM_MOUSEMOVE {
-                    PREV.set(event);
-                }
-                LRESULT(0)
-            }
-            update::WM_UPDATE => {
-                answered(update::unpack(wp, lp).unwrap_or(Answer::Failed(update::Fail::Crashed)));
-                LRESULT(0)
-            }
-            install::WM_INSTALL => {
-                match install::unpack(wp, lp) {
-                    Some((m, v)) => install_said(m, v),
-                    None => warn!("tray: an install message it cannot read ({:#x}, {:#x})", wp.0, lp.0),
-                }
-                LRESULT(0)
-            }
-            // Explorer restarted (or the taskbar changed scale): the old icon is gone, and the
-            // new taskbar may list hidden windows again.
-            _ if msg == TASKBAR_CREATED.get() => {
-                add(hwnd);
-                crate::ws::restore::resync_soon();
-                crate::backdrop::explorer_restarted();
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
-        }
+    match msg {
+        WM_TRAY => on_icon_event(hwnd, wp, lp),
+        update::WM_UPDATE => answered(update::unpack(wp, lp).unwrap_or(Answer::Failed(update::Fail::Crashed))),
+        install::WM_INSTALL => on_install_message(wp, lp),
+        _ if msg == TASKBAR_CREATED.get() => on_explorer_restart_or_taskbar_scale_change(hwnd),
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+    LRESULT(0)
+}
+
+fn version_4_event(lp: LPARAM) -> u32 {
+    (lp.0 & 0xFFFF) as u32
+}
+
+fn version_4_icon_point(wp: WPARAM) -> POINT {
+    POINT { x: (wp.0 & 0xFFFF) as i16 as i32, y: (wp.0 >> 16 & 0xFFFF) as i16 as i32 }
+}
+
+fn on_icon_event(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let event = version_4_event(lp);
+    match event {
+        NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => clicked(hwnd, event, version_4_icon_point(wp)),
+        NIN_BALLOONUSERCLICK => run_balloon_click(hwnd),
+        _ => {}
+    }
+    if event != WM_MOUSEMOVE {
+        LAST_ICON_EVENT_BUT_MOUSE_MOVES.set(event);
     }
 }
 
-/// A hidden top level window, since TaskbarCreated never reaches message only windows.
-/// Tool window, so des-k never manages it.
+fn run_balloon_click(hwnd: HWND) {
+    match BALLOON_CLICK.take() {
+        Some(Click::Open(what)) => open(Path::new(&what)),
+        Some(Click::Install(v)) => install::start(hwnd, v),
+        Some(Click::Check) => {
+            ANSWER_THE_MENU_ITEM_SAYS.set(None);
+            NEXT_ANSWER_SHOWS_OVER_THE_WARNING.set(true);
+            update::check(hwnd);
+        }
+        Some(Click::Resume) => crate::ws::pause::resume(),
+        None => {}
+    }
+}
+
+fn on_install_message(wp: WPARAM, lp: LPARAM) {
+    match install::unpack(wp, lp) {
+        Some((m, v)) => install_said(m, v),
+        None => warn!("tray: an install message it cannot read ({:#x}, {:#x})", wp.0, lp.0),
+    }
+}
+
+fn on_explorer_restart_or_taskbar_scale_change(hwnd: HWND) {
+    add(hwnd);
+    crate::ws::restore::resync_soon();
+    crate::backdrop::explorer_restarted();
+}
+
 pub fn init() {
-    unsafe {
-        let Ok(inst) = GetModuleHandleW(None) else { return };
-        TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: CLASS, ..Default::default() };
-        RegisterClassW(&wc);
-        match CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("des-k"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None) {
-            Ok(h) => {
-                // Explorer runs without admin; an admin des-k would never hear its clicks or
-                // its restart otherwise (spec 0008). Only these two, nothing else.
-                for m in [WM_TRAY, TASKBAR_CREATED.get()] {
-                    if let Err(e) = ChangeWindowMessageFilterEx(h, m, MSGFLT_ALLOW, None) {
-                        warn!("tray: message {m:#x} not let in from explorer: {e}");
-                    }
-                }
-                WND.set(Some(h));
-                add(h);
-            }
-            Err(e) => warn!("tray: window not created: {e}"),
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let Ok(inst) = (unsafe { GetModuleHandleW(None) }) else { return };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: CLASS, ..Default::default() };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    unsafe { RegisterClassW(&wc) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    match unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("des-k"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None) } {
+        Ok(h) => {
+            let_in_the_icon_and_taskbar_messages_from_explorer(h);
+            WND.set(Some(h));
+            add(h);
+        }
+        Err(e) => warn!("tray: window not created: {e}"),
+    }
+}
+
+fn let_in_the_icon_and_taskbar_messages_from_explorer(hwnd: HWND) {
+    for m in [WM_TRAY, TASKBAR_CREATED.get()] {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        if let Err(e) = unsafe { ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None) } {
+            warn!("tray: message {m:#x} not let in from explorer: {e}");
         }
     }
 }
 
-/// On a clean exit only; after a hard kill the icon lingers until the mouse passes over it.
 pub fn remove() {
     if let Some(h) = WND.get() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
         unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &data(h)); }
     }
 }
@@ -165,149 +159,155 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 fn add(hwnd: HWND) {
-    // Drawn again each time, so a taskbar scale change gets a sharp icon.
-    if let Some(old) = ICON.take() {
-        unsafe { let _ = DestroyIcon(old); }
-    }
-    ICON.set(draw_icon());
+    redraw_icon_at_the_taskbars_scale();
     let mut nid = data(hwnd);
-    // Version 4 hides the tooltip unless asked to show it.
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | TIP_SHOWN_UNDER_VERSION_4;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = ICON.get().unwrap_or_default();
-    copy(&mut nid.szTip, &tip());
-    unsafe {
-        // At login explorer may not be ready yet; its TaskbarCreated brings us back here.
-        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() && !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
-            // No taskbar at all is explorer starting or stopped, not a failure: the icon comes
-            // with its TaskbarCreated (tried 2026-11-22, des-k started with explorer stopped).
-            if FindWindowW(w!("Shell_TrayWnd"), None).is_err() {
-                if !WAITING.replace(true) {
-                    info!("tray: waiting for the taskbar (explorer is starting)");
-                }
-                return;
-            }
-            return error!("tray: icon not added");
-        }
-        if WAITING.replace(false) {
-            info!("tray: icon added");
-        }
-        // Set again after every add: a restarted explorer forgets it. Version 4 tells a
-        // keyboard open from a click (spec 0017 AC-TRY-8).
-        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        if !Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool() {
-            warn!("tray: icon version 4 refused, the menu can't tell a keyboard open from a click");
-        }
+    copy_cut_to_fit_with_ending_zero(&mut nid.szTip, &tip());
+    if !add_or_modify(&nid) {
+        return wait_quietly_while_there_is_no_taskbar();
     }
-    if let Some((title, text, warn)) = HELD.take() {
+    if WAITING_FOR_THE_TASKBAR.replace(false) {
+        info!("tray: icon added");
+    }
+    set_version_4_again_since_a_restarted_explorer_forgets_it(&mut nid);
+    if let Some((title, text, warn)) = BALLOON_HELD_FOR_THE_ICON.take() {
         show(hwnd, &title, &text, warn);
     }
 }
 
-/// A click on the icon, Enter or Space on it, or its context menu: opens the menu, or closes
-/// it. A repeat of the same event within a double click's time is ignored (Enter often sends
-/// NIN_KEYSELECT twice), and so is an open right after the menu lost focus, which was this
-/// same click on the icon (AC-TRY-9).
-fn clicked(hwnd: HWND, event: u32, at: POINT) {
-    let (now, dbl) = unsafe { (GetTickCount(), GetDoubleClickTime()) };
-    if TOGGLED.get().is_some_and(|(e, t)| e == event && now.wrapping_sub(t) < dbl) {
+fn redraw_icon_at_the_taskbars_scale() {
+    if let Some(old) = ICON.take() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+        unsafe { let _ = DestroyIcon(old); }
+    }
+    ICON.set(draw_icon());
+}
+
+fn add_or_modify(nid: &NOTIFYICONDATAW) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { Shell_NotifyIconW(NIM_ADD, nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, nid).as_bool() }
+}
+
+fn wait_quietly_while_there_is_no_taskbar() {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    if unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_err() {
+        if !WAITING_FOR_THE_TASKBAR.replace(true) {
+            info!("tray: waiting for the taskbar (explorer is starting)");
+        }
         return;
     }
-    TOGGLED.set(Some((event, now)));
+    error!("tray: icon not added")
+}
+
+fn set_version_4_again_since_a_restarted_explorer_forgets_it(nid: &mut NOTIFYICONDATAW) {
+    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, nid) }.as_bool() {
+        warn!("tray: icon version 4 refused, the menu can't tell a keyboard open from a click");
+    }
+}
+
+fn clicked(hwnd: HWND, event: u32, at: POINT) {
+    if same_event_again_within_a_double_click(event) {
+        return;
+    }
     if tray_menu::is_open() {
         return tray_menu::close(true);
     }
     if tray_menu::just_lost() {
         return;
     }
-    // A right click sends WM_RBUTTONUP just before its WM_CONTEXTMENU; Shift+F10 and the menu key don't.
-    let keyboard = event == NIN_KEYSELECT || (event == WM_CONTEXTMENU && PREV.get() != WM_RBUTTONUP);
+    let keyboard = opened_by_keyboard(event);
     let id = NOTIFYICONIDENTIFIER { cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     let icon: Option<RECT> = unsafe { Shell_NotifyIconGetRect(&id) }.ok();
     tray_menu::open(menu(), at, icon, keyboard);
 }
 
-/// The tray's hidden window: it owns the hints window, which keeps that out of the taskbar
-/// and Alt+Tab (spec 0017 AC-HNT-7).
+fn same_event_again_within_a_double_click(event: u32) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let (now, double_click) = unsafe { (GetTickCount(), GetDoubleClickTime()) };
+    if LAST_MENU_TOGGLE_EVENT_AND_TIME.get().is_some_and(|(e, t)| e == event && now.wrapping_sub(t) < double_click) {
+        return true;
+    }
+    LAST_MENU_TOGGLE_EVENT_AND_TIME.set(Some((event, now)));
+    false
+}
+
+fn opened_by_keyboard(event: u32) -> bool {
+    let context_menu_with_no_right_button_up_before_it = event == WM_CONTEXTMENU && LAST_ICON_EVENT_BUT_MOUSE_MOVES.get() != WM_RBUTTONUP;
+    event == NIN_KEYSELECT || context_menu_with_no_right_button_up_before_it
+}
+
 pub fn window() -> Option<HWND> {
     WND.get()
 }
 
-/// `text` into a fixed buffer, cut to fit, always ending in a 0.
-fn copy(to: &mut [u16], text: &str) {
+fn copy_cut_to_fit_with_ending_zero(to: &mut [u16], text: &str) {
     let last = to.len() - 1;
     for (d, s) in to[..last].iter_mut().zip(text.encode_utf16().chain([0])) {
         *d = s;
     }
 }
 
-/// Once, when cloak.rs says a Windows update broke hiding: a warning balloon and a tooltip
-/// that stays, so a switch that hides nothing is never a mystery, and a click on the balloon
-/// checks for the des-k that fixes it (spec 0030 AC-7, AC-8). Main's 1 s check.
 pub fn warn_if_broken() {
-    if BROKEN.get() {
+    if HIDING_WARNING_SHOWN.get() {
         return;
     }
-    let Some(cause) = crate::cloak::cause() else { return };
+    let Some(cause) = crate::cloak::why_hiding_is_off() else { return };
     let check = "Click here to check for updates.";
     let (title, text, tip) = match cause {
-        // cloak.rs logged it as it found out (AC-9).
-        crate::cloak::Cause::Unknown(..) => {
-            let build = crate::log::windows_build();
-            // Nothing is hidden on this layout, so a listed window is one an earlier des-k hid (AC-10).
-            // Windows 11's toast shows 4 lines of text and cuts the rest, so with that note the
-            // same meaning goes in fewer words (tried 2026-11-24: the long form lost the note).
-            let text = match crate::ws::views::hidden_count() {
-                Some(n) if n > 0 => {
-                    let them = if n == 1 { "1 window".to_string() } else { format!("{n} windows") };
-                    format!("{build} is new to des-k, so switching hides nothing until an update. Click to check for one. Sign out and in to see {them} it hid.")
-                }
-                _ => format!("des-k does not know {build} yet, so switching hides nothing until des-k is updated. {check}"),
-            };
-            ("des-k does not know this Windows", text, format!("des-k: hiding is off, {build} is new to des-k"))
-        }
-        crate::cloak::Cause::Refused => {
+        crate::cloak::HidingOff::UnknownLayout(..) => unknown_windows_words(check),
+        crate::cloak::HidingOff::LayoutCheckKeepsFailing => {
             warn!("hiding windows does not work: Windows refuses des-k's SetCloak call, most likely after an update changed it. Switching hides nothing until des-k is updated.");
             let text = format!("A Windows update most likely changed what des-k uses to hide windows. Switching hides nothing until des-k is updated. The log says more. {check}");
             ("des-k cannot hide windows", text, "des-k: hiding windows does not work, see the log".to_string())
         }
     };
-    BROKEN_TIP.set(tip);
-    BROKEN.set(true);
+    HIDING_WARNING_TIP.set(tip);
+    HIDING_WARNING_SHOWN.set(true);
     balloon(title, &text, true, Some(Click::Check));
 }
 
-/// Screens came or went and windows moved with them (spec 0016 AC-13): one balloon, a line per
-/// screen. Never over the warning that hiding does not work: then the indicator and the log say it.
+fn unknown_windows_words(check: &str) -> (&'static str, String, String) {
+    let build = crate::log::windows_build();
+    let text = match crate::ws::views::hidden_count() {
+        Some(hidden_by_an_earlier_des_k) if hidden_by_an_earlier_des_k > 0 => {
+            let n = hidden_by_an_earlier_des_k;
+            let them = if n == 1 { "1 window".to_string() } else { format!("{n} windows") };
+            format!("{build} is new to des-k, so switching hides nothing until an update. Click to check for one. Sign out and in to see {them} it hid.")
+        }
+        _ => format!("des-k does not know {build} yet, so switching hides nothing until des-k is updated. {check}"),
+    };
+    ("des-k does not know this Windows", text, format!("des-k: hiding is off, {build} is new to des-k"))
+}
+
 pub fn screens_changed(lines: &[String]) {
-    if BROKEN.get() {
-        // Counted, not quoted: the lines name screens as you renamed them (spec 0023 AC-15).
+    if HIDING_WARNING_SHOWN.get() {
         return info!("tray: no balloon over the hiding warning, {} screen notes not shown", lines.len());
     }
     balloon("Screens changed", &lines.join("\n"), false, None);
 }
 
-/// Pause or resume happened: the icon goes gray or back to color, and the tooltip follows (spec
-/// 0039 AC-5). Never under the ws lock.
 pub fn paused_changed() {
     if let Some(h) = WND.get() {
         add(h);
     }
 }
 
-/// A start that came up paused (spec 0039 AC-5): once, and a click resumes.
 pub fn started_paused() {
     balloon("des-k is paused", "Click to resume", false, Some(Click::Resume));
 }
 
-/// state.txt could not be saved, so des-k hid nothing (spec 0034 AC-2). Once a run, from main's
-/// 1 s timer, never under the ws lock.
 pub fn cant_save() {
     balloon("des-k can't save your layout", "Check the free space on your system drive. Until it can save, des-k hides nothing.", true, None);
 }
 
-/// What a balloon click does: open a page or file through explorer, install a release, check
-/// for updates (the hiding warning's), or resume a pause (spec 0039).
 #[derive(Clone, Debug)]
 enum Click {
     Open(String),
@@ -316,14 +316,10 @@ enum Click {
     Resume,
 }
 
-/// A balloon from the icon, and what a click on it does. Sets the tooltip too, so the broken
-/// one stays (BROKEN is set before its balloon).
 fn balloon(title: &str, text: &str, warn: bool, click: Option<Click>) {
-    BALLOON.replace(click);
-    // No taskbar yet: no icon to carry it, so it waits for the icon. The latest one wins, as a
-    // new balloon replaces the one showing.
-    if WAITING.get() {
-        HELD.replace(Some((title.into(), text.into(), warn)));
+    BALLOON_CLICK.replace(click);
+    if WAITING_FOR_THE_TASKBAR.get() {
+        BALLOON_HELD_FOR_THE_ICON.replace(Some((title.into(), text.into(), warn)));
         return;
     }
     let Some(h) = WND.get() else { return };
@@ -332,135 +328,120 @@ fn balloon(title: &str, text: &str, warn: bool, click: Option<Click>) {
 
 fn show(h: HWND, title: &str, text: &str, warn: bool) {
     let mut nid = data(h);
-    // Without NIF_SHOWTIP, version 4 hides the tooltip from this balloon on.
-    nid.uFlags = NIF_TIP | NIF_INFO | NIF_SHOWTIP;
+    nid.uFlags = NIF_INFO | TIP_SHOWN_UNDER_VERSION_4;
     nid.dwInfoFlags = if warn { NIIF_WARNING } else { NIIF_INFO };
-    copy(&mut nid.szTip, &tip());
-    copy(&mut nid.szInfoTitle, title);
-    copy(&mut nid.szInfo, text);
-    unsafe {
-        if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
-            warn!("tray: balloon {title:?} not shown");
-        }
+    copy_cut_to_fit_with_ending_zero(&mut nid.szTip, &tip());
+    copy_cut_to_fit_with_ending_zero(&mut nid.szInfoTitle, title);
+    copy_cut_to_fit_with_ending_zero(&mut nid.szInfo, text);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+        warn!("tray: balloon {title:?} not shown");
     }
 }
 
-/// des-k's version: the one update.rs reads, else the one it was built as.
-fn version() -> String {
+fn read_or_built_version() -> String {
     update::ours().map_or_else(|| env!("CARGO_PKG_VERSION").to_string(), |v| v.to_string())
 }
 
-/// The update check's answer (spec 0015). The worker already logged it. While the broken
-/// warning shows, a balloon would replace it, so the answer goes on the menu's item instead
-/// (spec 0015 AC-9, spec 0017 AC-TRY-7), unless the warning's own click asked (spec 0030 AC-7).
 fn answered(a: Answer) {
-    let ours = version();
-    if BROKEN.get() || matches!(a, Answer::Newer(_)) {
-        ANSWER.set(Some(a));
+    let ours = read_or_built_version();
+    if HIDING_WARNING_SHOWN.get() || matches!(a, Answer::Newer(_)) {
+        ANSWER_THE_MENU_ITEM_SAYS.set(Some(a));
     }
-    if BROKEN.get() && !ASKED.replace(false) {
+    if HIDING_WARNING_SHOWN.get() && !NEXT_ANSWER_SHOWS_OVER_THE_WARNING.replace(false) {
         return;
     }
-    // Found again after a refusal: say so again, never download it (spec 0031 AC-5).
     if let Answer::Newer(v) = a
-        && let Some(f) = refused(v)
+        && let Some(f) = why_refused_this_run(v)
     {
-        return refused_balloon(v, f);
+        return refused_balloon_with_no_click(v, f);
     }
     match a {
         Answer::Newer(v) if install::can_install() => balloon("des-k update", &format!("des-k {v} is out (you have {ours}). Click here to install it."), false, Some(Click::Install(v))),
-        Answer::Newer(v) => balloon("des-k update", &format!("des-k {v} is out (you have {ours}). Click here to open its page."), false, Some(Click::Open(update::page(v)))),
-        Answer::Newest(_) => balloon("des-k is up to date", &format!("You have the newest des-k ({ours})."), false, None),
-        Answer::Failed(f) => balloon("Could not check for updates", &f.words(), true, None),
+        Answer::Newer(v) => balloon("des-k update", &format!("des-k {v} is out (you have {ours}). Click here to open its page."), false, Some(Click::Open(update::release_page(v)))),
+        Answer::UpToDate(_) => balloon("des-k is up to date", &format!("You have the newest des-k ({ours})."), false, None),
+        Answer::Failed(f) => balloon("Could not check for updates", &f.balloon_words(), true, None),
     }
 }
 
-/// `setup.log` when the setup wrote one, else the release's page (spec 0018 AC-8).
-fn log_or_page(v: Version) -> Click {
-    Click::Open(install::setup_log().map_or_else(|| update::page(v), |p| p.to_string_lossy().into_owned()))
+fn setup_log_or_release_page(v: Version) -> Click {
+    Click::Open(install::setup_log().map_or_else(|| update::release_page(v), |p| p.to_string_lossy().into_owned()))
 }
 
-/// The kind `v` was refused with this run, if it was.
-fn refused(v: Version) -> Option<InstallFail> {
-    install::refused().filter(|&(r, _)| r == v).map(|(_, f)| f)
+fn why_refused_this_run(v: Version) -> Option<InstallFail> {
+    install::refused_this_run().filter(|&(r, _)| r == v).map(|(_, f)| f)
 }
 
-/// A release that failed the publisher's proof (spec 0031 AC-5): no click, and never its page,
-/// which is exactly what an attacker would control.
-fn refused_balloon(v: Version, f: InstallFail) {
+fn refused_balloon_with_no_click(v: Version, f: InstallFail) {
     balloon(&format!("des-k refused {v}"), &f.reason(), true, None);
 }
 
-/// The install worker's word (spec 0018). Started only changes the item, which reads the
-/// phase. A failure says why, never over the broken warning (AC-9): the log has it, and the
-/// item offers the install again, or says it was refused (spec 0031).
 fn install_said(m: Msg, v: Version) {
     let Msg::Failed(f) = m else { return };
-    if BROKEN.get() {
+    if HIDING_WARNING_SHOWN.get() {
         return info!("tray: no balloon over the hiding warning: the install of {v} failed ({f:?})");
     }
     match f {
-        f if f.refused() => refused_balloon(v, f),
-        InstallFail::SetupStopped => balloon("des-k was not updated", &format!("The update to {v} did not install. Click here to open the setup's log."), true, Some(log_or_page(v))),
-        InstallFail::Slow => balloon("des-k was not updated", "The setup is taking unusually long. des-k carries on.", true, Some(log_or_page(v))),
-        f => balloon(&format!("Could not install des-k {v}"), &format!("{} Click here to open its page.", f.reason()), true, Some(Click::Open(update::page(v)))),
+        f if f.failed_the_publishers_proof() => refused_balloon_with_no_click(v, f),
+        InstallFail::SetupStopped => balloon("des-k was not updated", &format!("The update to {v} did not install. Click here to open the setup's log."), true, Some(setup_log_or_release_page(v))),
+        InstallFail::Slow => balloon("des-k was not updated", "The setup is taking unusually long. des-k carries on.", true, Some(setup_log_or_release_page(v))),
+        f => balloon(&format!("Could not install des-k {v}"), &format!("{} Click here to open its page.", f.reason()), true, Some(Click::Open(update::release_page(v)))),
     }
 }
 
-/// At start: what the last install did, once (spec 0018 AC-7, AC-8, AC-9).
 pub fn installed(o: Outcome) {
     let (title, text, warn, click) = match o {
         Outcome::Nothing => return,
         Outcome::Updated(v) => ("des-k updated", format!("You now have des-k {v}."), false, None),
-        Outcome::NotUpdated(v) => ("des-k was not updated", format!("The update to {v} did not install. Click here to open the setup's log."), true, Some(log_or_page(v))),
+        Outcome::NotUpdated(v) => ("des-k was not updated", format!("The update to {v} did not install. Click here to open the setup's log."), true, Some(setup_log_or_release_page(v))),
     };
-    if BROKEN.get() {
+    if HIDING_WARNING_SHOWN.get() {
         return info!("tray: no balloon over the hiding warning: {title}: {text}");
     }
     balloon(title, &text, warn, click);
 }
 
-/// Four rounded squares in one blend, purple at the bottom left to red at the top right.
-/// Both colors are strong enough to read on light and dark taskbars.
 pub fn draw_icon() -> Option<HICON> {
-    let s = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-    let px = if crate::ws::pause::paused() { gray(&logo_pixels(s)) } else { logo_pixels(s) };
-    // Ignored when the color bitmap has alpha, but CreateIconIndirect requires one.
-    let mask = vec![0u8; ((s + 15) / 16 * 2 * s) as usize];
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let side = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let px = if crate::ws::pause::paused() { gray(&logo_pixels(side)) } else { logo_pixels(side) };
+    let mask_unread_beside_alpha_yet_required = vec![0u8; ((side + 15) / 16 * 2 * side) as usize];
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
     unsafe {
-        let color = CreateBitmap(s, s, 1, 32, Some(px.as_ptr().cast()));
-        let hmask = CreateBitmap(s, s, 1, 1, Some(mask.as_ptr().cast()));
-        let info = ICONINFO { fIcon: BOOL(1), hbmMask: hmask, hbmColor: color, ..Default::default() };
-        let icon = CreateIconIndirect(&info); // copies both bitmaps
+        let color = CreateBitmap(side, side, 1, 32, Some(px.as_ptr().cast()));
+        let mask = CreateBitmap(side, side, 1, 1, Some(mask_unread_beside_alpha_yet_required.as_ptr().cast()));
+        let info = ICONINFO { fIcon: BOOL(1), hbmMask: mask, hbmColor: color, ..Default::default() };
+        let icon_holding_copies_of_both = CreateIconIndirect(&info);
         let _ = DeleteObject(color.into());
-        let _ = DeleteObject(hmask.into());
-        icon.inspect_err(|e| warn!("tray: icon not drawn: {e}")).ok()
+        let _ = DeleteObject(mask.into());
+        icon_holding_copies_of_both.inspect_err(|e| warn!("tray: icon not drawn: {e}")).ok()
     }
 }
 
-/// The logo `s` px square, 0xAARRGGBB, top row first.
-fn logo_pixels(s: i32) -> Vec<u32> {
+fn logo_pixels(side: i32) -> Vec<u32> {
     const PURPLE: [u32; 3] = [0x8E, 0x3F, 0xD9];
     const RED: [u32; 3] = [0xE5, 0x39, 0x35];
-    let span = (2 * (s - 1)) as u32;
-    let blend = |x: i32, y: i32| {
-        let t = (x + s - 1 - y) as u32; // 0 at the bottom left, span at the top right
-        let c = |i: usize| (PURPLE[i] * (span - t) + RED[i] * t) / span;
-        0xFF00_0000 | c(0) << 16 | c(1) << 8 | c(2) // 0xAARRGGBB
+    let span = (2 * (side - 1)) as u32;
+    let purple_bottom_left_to_red_top_right = |x: i32, y: i32| {
+        let toward_red = (x + side - 1 - y) as u32;
+        let channel = |i: usize| (PURPLE[i] * (span - toward_red) + RED[i] * toward_red) / span;
+        0xFF00_0000 | channel(0) << 16 | channel(1) << 8 | channel(2)
     };
-    let gap = (s / 8).max(2);
-    let q = (s - gap) / 2;
-    let off = (s - 2 * q - gap) / 2;
-    let mut px = vec![0u32; (s * s) as usize];
-    for oy in [off, off + q + gap] {
-        for ox in [off, off + q + gap] {
-            for dy in 0..q {
-                for dx in 0..q {
-                    let (ex, ey) = (dx == 0 || dx == q - 1, dy == 0 || dy == q - 1);
-                    if ex && ey {
-                        continue; // corner pixel: rounds the square
+    let gap = (side / 8).max(2);
+    let square = (side - gap) / 2;
+    let margin = (side - 2 * square - gap) / 2;
+    let mut px = vec![0u32; (side * side) as usize];
+    for oy in [margin, margin + square + gap] {
+        for ox in [margin, margin + square + gap] {
+            for dy in 0..square {
+                for dx in 0..square {
+                    let corner_left_out_to_round_the_square = (dx == 0 || dx == square - 1) && (dy == 0 || dy == square - 1);
+                    if corner_left_out_to_round_the_square {
+                        continue;
                     }
-                    px[((oy + dy) * s + ox + dx) as usize] = blend(ox + dx, oy + dy);
+                    px[((oy + dy) * side + ox + dx) as usize] = purple_bottom_left_to_red_top_right(ox + dx, oy + dy);
                 }
             }
         }
@@ -468,71 +449,57 @@ fn logo_pixels(s: i32) -> Vec<u32> {
     px
 }
 
-/// The logo in gray, for a paused des-k (spec 0039 AC-5): each pixel's own lightness, so the
-/// squares keep their shape and blend, and alpha stays as it was.
 fn gray(px: &[u32]) -> Vec<u32> {
     px.iter()
         .map(|&p| {
             let ch = |shift: u32| (p >> shift & 0xFF) as f32;
-            let l = (0.299 * ch(16) + 0.587 * ch(8) + 0.114 * ch(0)).round() as u32;
-            p & 0xFF00_0000 | l << 16 | l << 8 | l
+            let lightness = (0.299 * ch(16) + 0.587 * ch(8) + 0.114 * ch(0)).round() as u32;
+            p & 0xFF00_0000 | lightness << 16 | lightness << 8 | lightness
         })
         .collect()
 }
 
-/// A workspace chip's geometry, in px of a 16 px icon (spec 0025 AC-10). Not wired to the
-/// icon yet: the design pass renders the candidates, and the approved one is wired in task 2.
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {
-    /// The chip's margin inside the icon, and its corner radius (half the side: a circle).
     pub(crate) inset: f32,
-    pub(crate) radius: f32,
-    /// The digit's em size, and whether it is Segoe UI Variable's Small cut, drawn for small text.
-    pub(crate) em: f32,
-    pub(crate) small: bool,
-    /// The attention dot's center and radius, and the clear ring cut around it.
-    pub(crate) dot: (f32, f32, f32),
-    pub(crate) gap: f32,
+    pub(crate) corner_radius: f32,
+    pub(crate) digit_em: f32,
+    pub(crate) segoe_small_cut: bool,
+    pub(crate) dot_center_and_radius: (f32, f32, f32),
+    pub(crate) clear_ring_around_dot: f32,
 }
 
-/// A pixel being drawn: straight (not premultiplied) red, green, blue, alpha, 0 to 1.
-type Px = [f32; 4];
+type StraightPixel = [f32; 4];
 
-fn unpack(c: u32) -> [f32; 3] {
+fn rgb_of(c: u32) -> [f32; 3] {
     [(c >> 16 & 0xFF) as f32 / 255.0, (c >> 8 & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0]
 }
 
-/// `c` at coverage `a` laid over `d`.
-fn over(d: &mut Px, c: u32, a: f32) {
-    let out = a + d[3] * (1.0 - a);
+fn lay_over(below: &mut StraightPixel, c: u32, coverage: f32) {
+    let out = coverage + below[3] * (1.0 - coverage);
     if out > 0.0 {
-        let c = unpack(c);
+        let c = rgb_of(c);
         for i in 0..3 {
-            d[i] = (c[i] * a + d[i] * d[3] * (1.0 - a)) / out;
+            below[i] = (c[i] * coverage + below[i] * below[3] * (1.0 - coverage)) / out;
         }
     }
-    d[3] = out;
+    below[3] = out;
 }
 
-/// Straight alpha 0xAARRGGBB, as an icon takes it: premultiplied edges would draw a dark fringe.
-fn pack(p: &[Px]) -> Vec<u32> {
+fn straight_argb_since_premultiplied_edges_draw_a_dark_fringe(p: &[StraightPixel]) -> Vec<u32> {
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     p.iter().map(|d| ch(d[3]) << 24 | ch(d[0]) << 16 | ch(d[1]) << 8 | ch(d[2])).collect()
 }
 
-/// How much of pixel x, y a rounded box covers (center, half side, radius, all in px): 1 inside,
-/// 0 outside, smooth across the one pixel on its edge.
-fn cover(x: i32, y: i32, c: f32, half: f32, r: f32, grow: f32) -> f32 {
-    let (qx, qy) = ((x as f32 + 0.5 - c).abs() - (half - r), (y as f32 + 0.5 - c).abs() - (half - r));
-    let d = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - r - grow;
-    (0.5 - d).clamp(0.0, 1.0)
+fn rounded_box_coverage(x: i32, y: i32, center: f32, half: f32, radius: f32, grow: f32) -> f32 {
+    let (qx, qy) = ((x as f32 + 0.5 - center).abs() - (half - radius), (y as f32 + 0.5 - center).abs() - (half - radius));
+    let distance = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - radius - grow;
+    (0.5 - distance).clamp(0.0, 1.0)
 }
 
-/// Windows' own hinted grayscale glyph for `ch`, `em` px: its width, height and coverage (0 to 64),
-/// row by row. The same shape Windows draws grey smoothed text with, so a 9 px digit stays sharp.
-fn glyph(ch: char, em: f32, small: bool) -> Option<(i32, i32, Vec<u8>)> {
-    let face = match (crate::ui::fonts::variable(), small) {
+fn windows_hinted_gray_glyph(ch: char, em: f32, small: bool) -> Option<(i32, i32, Vec<u8>)> {
+    let face = match (crate::ui::fonts::has_segoe_ui_variable(), small) {
         (true, true) => "Segoe UI Variable Small Semibold",
         (true, false) => "Segoe UI Variable Display Semibold",
         (false, _) => "Segoe UI Semibold",
@@ -541,6 +508,8 @@ fn glyph(ch: char, em: f32, small: bool) -> Option<(i32, i32, Vec<u8>)> {
     let one = FIXED { fract: 0, value: 1 };
     let mat = MAT2 { eM11: one, eM22: one, ..Default::default() };
     let mut gm = GLYPHMETRICS::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
     unsafe {
         let dc = CreateCompatibleDC(None);
         let old = SelectObject(dc, font.into());
@@ -553,115 +522,110 @@ fn glyph(ch: char, em: f32, small: bool) -> Option<(i32, i32, Vec<u8>)> {
         if !got {
             return None;
         }
-        // Rows are padded to whole DWORDs.
         let (w, h) = (gm.gmBlackBoxX as i32, gm.gmBlackBoxY as i32);
-        let pitch = ((w + 3) & !3) as usize;
-        Some((w, h, (0..h as usize).flat_map(|y| buf[y * pitch..y * pitch + w as usize].to_vec()).collect()))
+        let row_padded_to_whole_dwords = ((w + 3) & !3) as usize;
+        Some((w, h, (0..h as usize).flat_map(|y| buf[y * row_padded_to_whole_dwords..y * row_padded_to_whole_dwords + w as usize].to_vec()).collect()))
     }
 }
 
-/// The chip for workspace `n` (1 to 9), `size` px square: `fill` with `n` in `ink`, and in light
-/// a one pixel `edge` inside its rim. None when Windows gives no glyph.
 #[allow(dead_code)]
 pub(crate) fn chip_pixels(size: i32, sh: &Shape, fill: u32, ink: u32, edge: Option<u32>, n: usize) -> Option<Vec<u32>> {
-    let s = size as f32 / 16.0;
-    let (c, half, r) = (size as f32 / 2.0, (8.0 - sh.inset) * s, sh.radius * s);
-    let rim = s.floor().max(1.0);
+    let scale = size as f32 / 16.0;
+    let (center, half, radius) = (size as f32 / 2.0, (8.0 - sh.inset) * scale, sh.corner_radius * scale);
+    let rim = scale.floor().max(1.0);
     let mut px = vec![[0.0f32; 4]; (size * size) as usize];
     for y in 0..size {
         for x in 0..size {
-            let a = cover(x, y, c, half, r, 0.0);
+            let a = rounded_box_coverage(x, y, center, half, radius, 0.0);
             let p = &mut px[(y * size + x) as usize];
             match edge {
                 Some(e) => {
-                    over(p, e, a);
-                    let inner = cover(x, y, c, half, r, -rim);
-                    let k = unpack(fill);
-                    let e = unpack(e);
+                    lay_over(p, e, a);
+                    let inner = rounded_box_coverage(x, y, center, half, radius, -rim);
+                    let k = rgb_of(fill);
+                    let e = rgb_of(e);
                     for i in 0..3 {
                         p[i] = e[i] + (k[i] - e[i]) * inner;
                     }
                 }
-                None => over(p, fill, a),
+                None => lay_over(p, fill, a),
             }
         }
     }
-    // Whole pixels, centered on the glyph's own ink: the hinted shape stays on the grid.
-    let (w, h, g) = glyph(char::from_digit(n as u32, 10)?, sh.em * s, sh.small)?;
-    let (left, top) = (((size - w) as f32 / 2.0).round() as i32, ((size - h) as f32 / 2.0).round() as i32);
+    let (w, h, g) = windows_hinted_gray_glyph(char::from_digit(n as u32, 10)?, sh.digit_em * scale, sh.segoe_small_cut)?;
+    let (left_on_whole_pixels, top_on_whole_pixels) = (((size - w) as f32 / 2.0).round() as i32, ((size - h) as f32 / 2.0).round() as i32);
     for gy in 0..h {
         for gx in 0..w {
-            let (x, y) = (left + gx, top + gy);
+            let (x, y) = (left_on_whole_pixels + gx, top_on_whole_pixels + gy);
             let k = g[(gy * w + gx) as usize] as f32 / 64.0;
             if k > 0.0 && (0..size).contains(&x) && (0..size).contains(&y) {
                 let p = &mut px[(y * size + x) as usize];
-                let i = unpack(ink);
+                let i = rgb_of(ink);
                 for j in 0..3 {
                     p[j] += (i[j] - p[j]) * k;
                 }
             }
         }
     }
-    Some(pack(&px))
+    Some(straight_argb_since_premultiplied_edges_draw_a_dark_fringe(&px))
 }
 
-/// The attention dot in `color` on an icon's pixels, with a clear ring cut around it so it
-/// reads on any chip and any taskbar (spec 0025 AC-6).
 #[allow(dead_code)]
 pub(crate) fn with_dot(icon: &[u32], size: i32, sh: &Shape, color: u32) -> Vec<u32> {
-    let s = size as f32 / 16.0;
-    let (cx, cy, r) = (sh.dot.0 * s, sh.dot.1 * s, sh.dot.2 * s);
+    let scale = size as f32 / 16.0;
+    let (dot_x, dot_y, dot_r) = sh.dot_center_and_radius;
+    let (cx, cy, r) = (dot_x * scale, dot_y * scale, dot_r * scale);
     let round = |x: i32, y: i32, r: f32| {
         let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) - r;
         (0.5 - d).clamp(0.0, 1.0)
     };
-    let mut px: Vec<Px> = icon.iter().map(|&c| {
-        let [r, g, b] = unpack(c);
+    let mut px: Vec<StraightPixel> = icon.iter().map(|&c| {
+        let [r, g, b] = rgb_of(c);
         [r, g, b, (c >> 24) as f32 / 255.0]
     }).collect();
     for y in 0..size {
         for x in 0..size {
             let p = &mut px[(y * size + x) as usize];
-            p[3] *= 1.0 - round(x, y, r + sh.gap * s);
-            over(p, color, round(x, y, r));
+            p[3] *= 1.0 - round(x, y, r + sh.clear_ring_around_dot * scale);
+            lay_over(p, color, round(x, y, r));
         }
     }
-    pack(&px)
+    straight_argb_since_premultiplied_edges_draw_a_dark_fringe(&px)
 }
 
-/// What the menu shows now (spec 0017 AC-TRY-2 to AC-TRY-7).
-fn menu() -> Menu {
+fn update_item_now() -> Check {
     let ours = update::ours();
-    let check = match (install::phase(), ANSWER.get()) {
+    match (install::phase(), ANSWER_THE_MENU_ITEM_SAYS.get()) {
         (Phase::Downloading(v), _) => Check::Downloading(v),
         (Phase::Installing(v), _) => Check::Installing(v),
         _ if update::running() => Check::Busy,
-        (_, Some(Answer::Newer(v))) => match refused(v) {
+        (_, Some(Answer::Newer(v))) => match why_refused_this_run(v) {
             Some(f) => Check::Refused(v, f),
             None if install::can_install() => Check::Install(v),
             None => Check::Newer(v),
         },
-        (_, Some(Answer::Newest(v))) => Check::Newest(ours.unwrap_or(v)),
+        (_, Some(Answer::UpToDate(v))) => Check::UpToDate(ours.unwrap_or(v)),
         (_, Some(Answer::Failed(f))) => Check::Failed(f),
         (_, None) => Check::Ready,
-    };
-    // With Windows' gestures off, quitting leaves the touchpad with none: say for how long.
+    }
+}
+
+fn menu() -> Menu {
+    let check = update_item_now();
     let st = crate::setup::state();
-    let quit = match (st.off, st.saved) {
-        (true, true) => Quit::Saved,
-        (true, false) => Quit::Stops,
+    let quit = match (st.windows_gestures_off, st.values_saved) {
+        (true, true) => Quit::GesturesBackAtSignIn,
+        (true, false) => Quit::NoGesturesUntilYouTurnThemOn,
         _ => Quit::Plain,
     };
     Menu {
-        version: version(),
+        version: read_or_built_version(),
         screens: crate::ws::views::tray_screens(),
-        broken: BROKEN.get(),
+        broken: HIDING_WARNING_SHOWN.get(),
         hints_key: crate::settings::get().hints.first().copied(),
         paused: crate::ws::pause::paused(),
-        // Windows' gestures stay off while paused, so a swipe does nothing (spec 0039 AC-4).
-        swipes_off: crate::touchpad::present() && st.off,
-        // Debug builds with a console log there instead of to the file.
-        log: log_path().exists(),
+        swipes_off: crate::touchpad::present() && st.windows_gestures_off,
+        log_file_exists: log_path().exists(),
         check,
         quit,
     }
@@ -671,51 +635,43 @@ fn log_path() -> std::path::PathBuf {
     crate::ws::store::data_dir().join("des-k.log")
 }
 
-/// Runs what you picked in the menu, which has closed already.
 pub fn act(id: Id) {
     let Some(hwnd) = WND.get() else { return };
     match id {
         Id::Hints => crate::hints::show(),
         Id::Settings => crate::settings_page::open(None),
         Id::Log => open(&log_path()),
-        Id::Update => match ANSWER.get() {
-            // A refused release is neither installed nor linked; its item checks again (spec 0031).
-            Some(Answer::Newer(v)) if refused(v).is_none() && install::can_install() => install::start(hwnd, v),
-            Some(Answer::Newer(v)) if refused(v).is_none() => open(Path::new(&update::page(v))),
-            // A check you start answers anew: the old answer goes.
+        Id::Update => match ANSWER_THE_MENU_ITEM_SAYS.get() {
+            Some(Answer::Newer(v)) if why_refused_this_run(v).is_none() && install::can_install() => install::start(hwnd, v),
+            Some(Answer::Newer(v)) if why_refused_this_run(v).is_none() => open(Path::new(&update::release_page(v))),
             _ => {
-                ANSWER.set(None);
+                ANSWER_THE_MENU_ITEM_SAYS.set(None);
                 update::check(hwnd);
             }
         },
         Id::Pause => crate::ws::pause::toggle(),
-        // Main's loop breaks on WM_CLOSE, the same path as `des-k --quit`.
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
         Id::Quit => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
     }
 }
 
-/// Opened by explorer, so the editor runs as you even when des-k runs as admin (spec 0008).
-/// Never from des-k itself: an admin ShellExecute follows file associations anything running
-/// as you can rewrite. Also takes a settings page like `ms-settings:devices-touchpad`.
 pub fn open(path: &Path) {
-    if let Err(e) = unsafe { open_by_explorer(path) } {
+    if let Err(e) = shell_execute_inside_explorer(path) {
         warn!("tray: explorer did not open {} ({e}); open it yourself, or try again once explorer runs", path.file_name().unwrap_or_default().display());
     }
 }
 
-/// The desktop's shell view hands out its IShellDispatch2, whose ShellExecute runs inside
-/// explorer. Documented COM, the route Raymond Chen describes for starting unelevated.
-unsafe fn open_by_explorer(path: &Path) -> windows::core::Result<()> {
+fn shell_execute_inside_explorer(path: &Path) -> windows::core::Result<()> {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
-        let mut loc = VARIANT::default();
-        (*loc.Anonymous.Anonymous).vt = VT_I4;
-        (*loc.Anonymous.Anonymous).Anonymous.lVal = CSIDL_DESKTOP as i32;
+        let mut desktop_location = VARIANT::default();
+        (*desktop_location.Anonymous.Anonymous).vt = VT_I4;
+        (*desktop_location.Anonymous.Anonymous).Anonymous.lVal = CSIDL_DESKTOP as i32;
         let empty = VARIANT::default();
-        let mut hwnd = 0;
-        let desktop = windows.FindWindowSW(&loc, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+        let mut desktop_window = 0;
+        let desktop = windows.FindWindowSW(&desktop_location, &empty, SWC_DESKTOP, &mut desktop_window, SWFO_NEEDDISPATCH)?;
         let browser: IShellBrowser = desktop.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
-        // The view only hands out IDispatch: asking for IShellFolderViewDual directly fails with E_NOINTERFACE.
         let view: IShellFolderViewDual = browser.QueryActiveShellView()?.GetItemObject::<IDispatch>(SVGIO_BACKGROUND)?.cast()?;
         let shell: IShellDispatch2 = view.Application()?.cast()?;
         shell.ShellExecute(&BSTR::from(path.to_string_lossy().as_ref()), &empty, &empty, &empty, &empty)
@@ -725,21 +681,20 @@ unsafe fn open_by_explorer(path: &Path) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{self, Theme, color::mix};
+    use crate::ui::{self, Theme, canvas::PIXEL_FORMAT_32BPP_ARGB, color::mix};
     use windows::Win32::Graphics::GdiPlus as gp;
 
-    /// The design pass's candidates (spec 0025 build plan task 1): the approved one stays.
-    const SHAPES: [(&str, Shape); 3] = [
-        ("tile", Shape { inset: 1.0, radius: 3.0, em: 12.0, small: false, dot: (14.0, 2.0, 2.0), gap: 1.0 }),
-        ("full", Shape { inset: 0.0, radius: 3.5, em: 13.0, small: false, dot: (14.0, 2.0, 2.0), gap: 1.0 }),
-        ("round", Shape { inset: 0.5, radius: 7.5, em: 12.0, small: false, dot: (14.0, 2.0, 2.0), gap: 1.0 }),
+    const DESIGN_PASS_CANDIDATES: [(&str, Shape); 3] = [
+        ("tile", Shape { inset: 1.0, corner_radius: 3.0, digit_em: 12.0, segoe_small_cut: false, dot_center_and_radius: (14.0, 2.0, 2.0), clear_ring_around_dot: 1.0 }),
+        ("full", Shape { inset: 0.0, corner_radius: 3.5, digit_em: 13.0, segoe_small_cut: false, dot_center_and_radius: (14.0, 2.0, 2.0), clear_ring_around_dot: 1.0 }),
+        ("round", Shape { inset: 0.5, corner_radius: 7.5, digit_em: 12.0, segoe_small_cut: false, dot_center_and_radius: (14.0, 2.0, 2.0), clear_ring_around_dot: 1.0 }),
     ];
 
-    /// Saves straight alpha pixels as a see through PNG.
-    fn save(w: i32, h: i32, px: &[u32], path: &std::path::Path) {
+    fn save_see_through_png(w: i32, h: i32, px: &[u32], path: &std::path::Path) {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
         unsafe {
             let mut image = std::ptr::null_mut();
-            gp::GdipCreateBitmapFromScan0(w, h, w * 4, 0x0026_200A, Some(px.as_ptr().cast()), &mut image); // straight ARGB
+            gp::GdipCreateBitmapFromScan0(w, h, w * 4, PIXEL_FORMAT_32BPP_ARGB, Some(px.as_ptr().cast()), &mut image);
             let png = windows::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
             let status = gp::GdipSaveImageToFile(image.cast(), &windows::core::HSTRING::from(path.as_os_str()), &png, std::ptr::null());
             assert_eq!(status.0, 0, "{}", path.display());
@@ -747,9 +702,7 @@ mod tests {
         }
     }
 
-    /// One theme's cells: workspaces 1 to 9, 3 with the dot, your deep blue and pale yellow
-    /// (spec 0020's render colors), the logo, the logo with the dot.
-    fn cells(size: i32, sh: &Shape, t: &Theme, yours: &Theme) -> Vec<Vec<u32>> {
+    fn one_themes_chips_then_your_colors_then_the_logo(size: i32, sh: &Shape, t: &Theme, yours: &Theme) -> Vec<Vec<u32>> {
         let chip = |t: &Theme, i: usize| {
             let b = t.b;
             let edge = (b.ws_edge > 0.0).then(|| mix(b.ws[i], 0, b.ws_edge));
@@ -764,11 +717,9 @@ mod tests {
         v
     }
 
-    /// Spec 0039 AC-5: the logo running and paused, side by side, at each tray size, in
-    /// target/tray/icon/paused-<size>.png. Gray must still read as des-k's four squares.
     #[test]
     #[ignore]
-    fn render_paused_icon() {
+    fn render_the_paused_icon_beside_the_running_one_so_gray_still_reads_as_four_squares() {
         ui::canvas::gdiplus();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("tray").join("icon");
         std::fs::create_dir_all(&dir).unwrap();
@@ -781,13 +732,12 @@ mod tests {
                 strip[row..row + s].copy_from_slice(&on[y * s..(y + 1) * s]);
                 strip[row + 2 * s..row + 3 * s].copy_from_slice(&off[y * s..(y + 1) * s]);
             }
-            save(w, size, &strip, &dir.join(format!("paused-{size}.png")));
+            save_see_through_png(w, size, &strip, &dir.join(format!("paused-{size}.png")));
         }
     }
 
-    // Spec 0039 AC-5: a paused icon is gray, every pixel, yet keeps the logo's shape exactly.
     #[test]
-    fn the_paused_icon_is_the_logo_in_gray() {
+    fn the_paused_icon_is_gray_in_every_pixel_yet_keeps_the_logos_exact_shape() {
         let (on, off) = (logo_pixels(16), gray(&logo_pixels(16)));
         for (a, b) in on.iter().zip(&off) {
             assert_eq!(a >> 24, b >> 24, "same shape");
@@ -797,11 +747,9 @@ mod tests {
         assert_ne!(on, off);
     }
 
-    /// Writes target/tray/icon/<shape>-<theme>-<size>.png strips for the design page
-    /// (pdesk-design/tray-number/), one cell a gap of one icon apart.
     #[test]
     #[ignore]
-    fn render_icons() {
+    fn render_the_chip_candidates_for_the_design_page_one_icon_apart() {
         ui::canvas::gdiplus();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("tray").join("icon");
         std::fs::create_dir_all(&dir).unwrap();
@@ -809,10 +757,10 @@ mod tests {
         let desert = ui::high_contrast([0xFFFAEF, 0x3D3D3D, 0x903909, 0xFFF5E3, 0x6D6D6D]);
         let (rose, rose_dark) = (ui::tests::rose(true), ui::tests::rose(false));
         let themes = [("light", ui::LIGHT, rose), ("dark", ui::DARK, rose_dark), ("aquatic", aquatic, aquatic), ("desert", desert, desert)];
-        for (name, sh) in &SHAPES {
+        for (name, sh) in &DESIGN_PASS_CANDIDATES {
             for (tn, t, yours) in &themes {
                 for size in [16, 20, 24, 32] {
-                    let cells = cells(size, sh, t, yours);
+                    let cells = one_themes_chips_then_your_colors_then_the_logo(size, sh, t, yours);
                     let w = size * (2 * cells.len() as i32 - 1);
                     let mut strip = vec![0u32; (w * size) as usize];
                     for (k, cell) in cells.iter().enumerate() {
@@ -821,21 +769,18 @@ mod tests {
                             strip[at..at + size as usize].copy_from_slice(&cell[(y * size) as usize..((y + 1) * size) as usize]);
                         }
                     }
-                    save(w, size, &strip, &dir.join(format!("{name}-{tn}-{size}.png")));
+                    save_see_through_png(w, size, &strip, &dir.join(format!("{name}-{tn}-{size}.png")));
                 }
             }
         }
     }
 
-    // Spec 0039 AC-5: at logon des-k starts before the taskbar, which is exactly when a start
-    // comes up paused. Its balloon must wait for the icon, click and all, or the one reminder
-    // that des-k is paused is lost (found after a reboot, 2026-11-26).
     #[test]
-    fn a_balloon_before_the_taskbar_waits_for_the_icon() {
-        WAITING.set(true);
+    fn a_balloon_before_the_taskbar_waits_for_the_icon_so_a_paused_start_at_logon_keeps_its_one_reminder() {
+        WAITING_FOR_THE_TASKBAR.set(true);
         started_paused();
-        assert_eq!(HELD.take(), Some(("des-k is paused".into(), "Click to resume".into(), false)));
-        assert!(matches!(BALLOON.take(), Some(Click::Resume)), "a click on it still resumes");
-        WAITING.set(false);
+        assert_eq!(BALLOON_HELD_FOR_THE_ICON.take(), Some(("des-k is paused".into(), "Click to resume".into(), false)));
+        assert!(matches!(BALLOON_CLICK.take(), Some(Click::Resume)), "a click on it still resumes");
+        WAITING_FOR_THE_TASKBAR.set(false);
     }
 }

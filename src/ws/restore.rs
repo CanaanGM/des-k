@@ -1,9 +1,5 @@
-// Coming back: load at start, the restore ticks after a new sign in, showing every window at exit
-// or after a panic, and the resync after explorer restarts.
 use super::*;
 
-/// Whether `load` started a restore, and why (spec 0003): after a new sign in, windows open
-/// before des-k started also go by their app's rule (spec 0027 AC-11).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Restoring {
     No,
@@ -11,23 +7,21 @@ pub enum Restoring {
     NewSignIn,
 }
 
-/// Matching reopened windows to saved entries after a new sign in (spec 0003).
 pub(super) struct Restore {
-    pub(super) saved: Vec<Entry>,   // as loaded, never changed
-    pub(super) pending: Vec<usize>, // indexes into saved not used yet
-    pub(super) resolved: HashSet<(isize, u32)>, // windows restore is finished with
-    pub(super) unclear_logged: HashSet<(isize, u32)>,
-    pub(super) cache: HashMap<(isize, u32), (String, String)>, // app and class; only titles change
+    pub(super) saved: Vec<Entry>,
+    pub(super) pending: Vec<usize>,
+    pub(super) resolved: HashSet<(RawWindow, Pid)>,
+    pub(super) unclear_logged: HashSet<(RawWindow, Pid)>,
+    pub(super) app_and_class: HashMap<(RawWindow, Pid), (String, String)>,
     pub(super) deadline: Instant,
     pub(super) hidden: usize,
     pub(super) kept: usize,
 }
 
-/// A fresh Shell for an exit path, waiting out an explorer restart: the exit gets one chance.
 pub(super) fn shell_for_exit() -> Option<Shell> {
     for _ in 0..20 {
         match Shell::new() {
-            Ok(sh) => return Some(sh),
+            Ok(shell) => return Some(shell),
             Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
     }
@@ -35,575 +29,561 @@ pub(super) fn shell_for_exit() -> Option<Shell> {
     None
 }
 
-/// Uncloak everything we hid. Used on --quit, Ctrl+C and the panic hook.
 pub fn restore_all() {
-    restore_in(&mut state());
+    restore_in(&mut lock_state());
 }
 
-pub(super) fn restore_in(s: &mut State) {
+pub(super) fn restore_in(state: &mut State) {
     let shell = shell_for_exit();
     let mut left = 0;
-    // Paused (spec 0039 AC-9): the next start comes up paused, so the held windows, their
-    // fingerprints and each screen's shown workspace are kept.
-    let paused = s.paused;
-    for m in s.monitors.values_mut() {
-        for (ws, list) in m.hidden.iter_mut().enumerate() {
-            // No shell: every window still exists and stays hidden, so every one is kept.
+    let paused = state.paused;
+    for monitor in state.monitors.values_mut() {
+        for (workspace, list) in monitor.hidden.iter_mut().enumerate() {
             let (shown, stuck) = show_all(std::mem::take(list), |raw| match &shell {
-                Some(sh) => uncloak(sh, raw),
+                Some(shell) => uncloak(shell, raw),
                 None => win::is_window(Some(HWND(raw as *mut _))).as_bool().then_some(false),
             });
             left += stuck.len();
             *list = stuck;
-            // One a pause could not show until now keeps its workspace like the rest.
-            if paused && let Some(held) = m.held.get_mut(ws) {
+            if paused && let Some(held) = monitor.held.get_mut(workspace) {
                 held.extend(shown.into_iter().map(|raw| (raw, pid_of(HWND(raw as *mut _)))));
             }
         }
-        // A remembered screen keeps the workspace it showed, for its windows' return (spec 0016 AC-5).
-        if m.device.is_some() && !paused {
-            m.active = 0;
+        let remembered = monitor.device.is_none();
+        if !remembered && !paused {
+            monitor.active = 0;
         }
     }
     if left > 0 {
         error!("{left} window(s) could not be shown: state.txt keeps them, the next start shows or adopts them");
     }
-    if let Err(e) = save_lines(s, left > 0 || paused) {
+    if let Err(e) = save_lines(state, left > 0 || paused) {
         error!("state.txt not saved: {e}");
     }
 }
 
-/// The panic hook's restore_all. The hook runs before unwinding drops a lock guard, so a
-/// panic mid switch leaves the state locked on this very thread, and locking again would
-/// hang: then show every window cloak.rs recorded instead.
 pub fn restore_after_panic() {
     match STATE.try_lock() {
-        Ok(mut s) => restore_in(&mut s),
-        Err(std::sync::TryLockError::Poisoned(e)) => restore_in(&mut e.into_inner()),
+        Ok(mut state) => restore_in(&mut state),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => restore_in(&mut poisoned.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => {
             warn!("panic while the layout was locked: showing every window des-k cloaked");
             let Some(shell) = shell_for_exit() else { return };
-            for raw in crate::cloak::ours() {
-                let _ = shell.hide(HWND(raw as *mut _), false);
+            for raw in crate::cloak::cloaked_by_us() {
+                let _ = shell.uncloak(HWND(raw as *mut _));
             }
         }
     }
 }
 
-/// Adopt the layout saved by a previous run (restart, update, hard kill). A saved window
-/// is ours only if it is still the same window (same pid) and still shell-cloaked on the
-/// CURRENT Windows desktop (windows on another Windows desktop are cloaked too). A workspace
-/// past its screen's count (lowered since) is that screen's last (spec 0040 AC-14). If its
-/// monitor is gone, or it would land in the active workspace, show it rather than lose it.
-///
-/// After a new sign in every handle is new, so instead the saved windows become the
-/// entries a restore matches reopened windows against (spec 0003). Returns whether a
-/// restore runs, and for a new sign in; main then drives it with `restore_tick`.
+#[derive(Default)]
+struct SavedLines {
+    logon: Option<(u64, i64)>,
+    hidden_to_adopt: Vec<(ScreenId, usize, RawWindow, Pid)>,
+    hidden_entries: Vec<(Entry, bool)>,
+    visible_entries: Vec<Entry>,
+    pinned_entries: Vec<(Entry, bool)>,
+    pinned_to_adopt: Vec<(RawWindow, Pid)>,
+    away_entries: Vec<(Entry, bool)>,
+    away_to_adopt: Vec<(RawWindow, Away, Fp)>,
+    held_to_adopt: Vec<(ScreenId, usize, RawWindow, Pid, Fp)>,
+    paused: bool,
+}
+
 pub fn load() -> Restoring {
-    let mut guard = state();
-    let s = &mut *guard;
-    s.logon = crate::restore::logon();
-    s.present = screen_ids();
-    s.seen = s.present.iter().map(|p| p.id.clone()).collect();
-    // Screens at start count as settled: a screen that leaves in the first seconds keeps its windows' spots.
-    s.layout = layout_of(&s.present);
-    s.calm = SETTLE_CHECKS;
-    log_screens(&s.present);
+    let mut guard = lock_state();
+    let state = &mut *guard;
+    read_screens_at_start_as_settled(state);
     let Ok(text) = std::fs::read_to_string(state_file()) else { return Restoring::No };
-    let present = s.seen.clone();
-    let st = settings::get();
-    let by_device: HashMap<String, String> = s.present.iter().map(|p| (p.device.clone(), p.id.clone())).collect();
-    let mut lines = parse_state(&text, |dev| by_device.get(dev).cloned());
-    clamp_lines(&mut lines, |id| st.count_for(id));
-    // An away window's W or P line is the same window as its A line: a restore must not match it twice.
-    let away_raws: HashSet<isize> = lines.iter().filter_map(|l| if let Line::A { raw, .. } = l { (*raw != 0).then_some(*raw) } else { None }).collect();
-    let (mut saved_logon, mut adopt, mut hidden, mut visible, mut pins) = (None, Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut pinned, mut aways, mut adopt_away) = (Vec::new(), Vec::new(), Vec::new());
-    let ((paused, held_lines), mut adopt_held) = (held_in(&lines), Vec::new());
+    let present = state.present_at_last_check.clone();
+    let current = settings::get();
+    let by_device: HashMap<String, ScreenId> = state.present.iter().map(|screen| (screen.device.clone(), screen.id.clone())).collect();
+    let mut lines = parse_state(&text, |device| by_device.get(device).cloned());
+    clamp_lines(&mut lines, |id| current.count_for(id));
+    let saved = sort_saved_lines(state, lines, &present);
+    let new_sign_in = saved.logon.is_some() && state.logon.is_some() && saved.logon != state.logon;
+    let cut_short = saved.hidden_entries.iter().chain(&saved.away_entries).any(|(_, from_a_restore_cut_short)| *from_a_restore_cut_short);
+    let restoring = restoring_kind(state.logon, new_sign_in, cut_short, &current);
+    let SavedLines { mut hidden_to_adopt, hidden_entries, visible_entries, pinned_entries, pinned_to_adopt, away_entries, away_to_adopt, held_to_adopt, paused, .. } = saved;
+    if !new_sign_in {
+        adopt_what_is_still_the_same_window(state, &pinned_to_adopt, away_to_adopt, held_to_adopt);
+    }
+    if paused {
+        set_paused(state, true);
+        show_held_cloaked(state);
+        let held_count: usize = state.monitors.values().map(|monitor| monitor.held.iter().map(Vec::len).sum::<usize>()).sum();
+        info!("starting paused: {held_count} window(s) kept on their workspaces");
+    }
+    if restoring != Restoring::No {
+        if new_sign_in {
+            hidden_to_adopt.clear();
+        }
+        start_restore(state, hidden_entries, visible_entries, pinned_entries, away_entries, new_sign_in, &current);
+    }
+    if !hidden_to_adopt.is_empty() && !adopt_hidden(state, hidden_to_adopt, &present) {
+        return restoring;
+    }
+    if !state.away.is_empty() {
+        info!("loaded saved layout: {} wait for a screen not plugged in", words(state.away.len()));
+    }
+    if !state.pinned.is_empty() {
+        info!("loaded saved layout: {} pinned window(s)", state.pinned.len());
+    }
+    save(state);
+    restoring
+}
+
+fn read_screens_at_start_as_settled(state: &mut State) {
+    state.logon = crate::restore::logon();
+    state.present = screen_ids();
+    state.present_at_last_check = state.present.iter().map(|screen| screen.id.clone()).collect();
+    state.layout_at_last_check = layout_of(&state.present);
+    state.checks_layout_held = SETTLE_CHECKS;
+    log_screens(&state.present);
+}
+
+fn sort_saved_lines(state: &mut State, lines: Vec<Line>, present: &HashSet<ScreenId>) -> SavedLines {
+    let away_raws: HashSet<RawWindow> = lines.iter().filter_map(|line| if let Line::A { raw, .. } = line { (*raw != 0).then_some(*raw) } else { None }).collect();
+    let (paused, held_lines) = held_in(&lines);
+    let mut saved = SavedLines { paused, ..SavedLines::default() };
     for line in lines {
         match line {
-            Line::L(id, time) => saved_logon = Some((id, time)),
+            Line::L(id, time) => saved.logon = Some((id, time)),
             Line::Z | Line::H { .. } => {}
             Line::M { id, active, area, name } => {
                 let here = present.contains(&id);
-                let m = mon_mut(s, &id);
-                // An active workspace that no longer exists starts at the first one.
-                m.active = if active < m.hidden.len() { active } else { 0 };
-                // Away windows' spots are relative to the area it had: kept until they are home.
+                let monitor = monitor_mut(state, &id);
+                monitor.active = if active < monitor.hidden.len() { active } else { 0 };
                 if area != RECT::default() {
-                    m.area = area;
+                    monitor.last_work_area = area;
                 }
                 if !here {
-                    m.name = name; // remembered (spec 0016 AC-8)
+                    monitor.name = name;
                 }
             }
             Line::W { id, ws, raw, pid, spot, fp } => {
                 if let Some(fp) = fp.filter(|_| !away_raws.contains(&raw)) {
-                    hidden.push((Entry { dev: id.clone(), ws: Some(ws), pin: false, away: false, spot, fp }, raw == 0));
+                    saved.hidden_entries.push((Entry { screen_id: id.clone(), ws: Some(ws), pin: false, away: false, spot, fp }, raw == 0));
                 }
                 if raw != 0 {
                     if let Some(spot) = spot {
-                        s.spots.insert(raw, (id.clone(), spot));
+                        state.spots.insert(raw, (id.clone(), spot));
                     }
-                    adopt.push((id, ws, raw, pid));
+                    saved.hidden_to_adopt.push((id, ws, raw, pid));
                 }
             }
-            Line::V { id, spot, fp } => visible.extend(fp.map(|fp| Entry { dev: id, ws: None, pin: false, away: false, spot, fp })),
+            Line::V { id, spot, fp } => saved.visible_entries.extend(fp.map(|fp| Entry { screen_id: id, ws: None, pin: false, away: false, spot, fp })),
             Line::P { id, raw, pid, spot, fp } => {
                 if let Some(fp) = fp.filter(|_| !away_raws.contains(&raw)) {
-                    pinned.push((Entry { dev: id, ws: None, pin: true, away: false, spot, fp }, raw == 0));
+                    saved.pinned_entries.push((Entry { screen_id: id, ws: None, pin: true, away: false, spot, fp }, raw == 0));
                 }
                 if raw != 0 {
-                    pins.push((raw, pid));
+                    saved.pinned_to_adopt.push((raw, pid));
                 }
             }
             Line::A { raw, away, fp: Some(fp) } => {
-                aways.push((Entry { dev: away.home.clone(), ws: Some(away.ws), pin: away.pinned, away: true, spot: Some(away.spot), fp: fp.clone() }, raw == 0));
+                saved.away_entries.push((Entry { screen_id: away.home.clone(), ws: Some(away.ws), pin: away.pinned, away: true, spot: Some(away.spot), fp: fp.clone() }, raw == 0));
                 if raw != 0 {
-                    adopt_away.push((raw, away, fp));
+                    saved.away_to_adopt.push((raw, away, fp));
                 }
             }
             Line::A { .. } => {}
         }
     }
-    // A held window: an entry a restore holds, like a W line's (spec 0039 AC-10).
-    for (id, ws, raw, pid, spot, fp) in held_lines {
+    for (id, workspace, raw, pid, spot, fp) in held_lines {
         if !away_raws.contains(&raw) {
-            hidden.push((Entry { dev: id.clone(), ws: Some(ws), pin: false, away: false, spot, fp: fp.clone() }, raw == 0));
+            saved.hidden_entries.push((Entry { screen_id: id.clone(), ws: Some(workspace), pin: false, away: false, spot, fp: fp.clone() }, raw == 0));
         }
         if raw != 0 {
             if let Some(spot) = spot {
-                s.spots.insert(raw, (id.clone(), spot));
+                state.spots.insert(raw, (id.clone(), spot));
             }
-            adopt_held.push((id, ws, raw, pid, fp));
+            saved.held_to_adopt.push((id, workspace, raw, pid, fp));
         }
     }
+    saved
+}
 
-    let new_sign_in = saved_logon.is_some() && s.logon.is_some() && saved_logon != s.logon;
-    let cut_short = hidden.iter().chain(&aways).any(|(_, cut)| *cut);
-    let since = s.logon.map_or(0, |(_, t)| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) - t);
-    let late = since > (st.restore_minutes as i64 + 2) * 60;
-    if st.restore_enabled && new_sign_in && late {
-        info!("restore: signed in {} min ago, skipped", since / 60);
+fn restoring_kind(logon: Option<(u64, i64)>, new_sign_in: bool, cut_short: bool, current: &settings::Settings) -> Restoring {
+    let since_sign_in = logon.map_or(0, |(_, time)| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64) - time);
+    let late = since_sign_in > (current.restore_minutes as i64 + 2) * 60;
+    if current.restore_enabled && new_sign_in && late {
+        info!("restore: signed in {} min ago, skipped", since_sign_in / 60);
     }
-    let restoring = match st.restore_enabled && if new_sign_in { !late } else { cut_short } {
+    match current.restore_enabled && if new_sign_in { !late } else { cut_short } {
         false => Restoring::No,
         true if new_sign_in => Restoring::NewSignIn,
         true => Restoring::Resume,
-    };
-    // A restart in the same sign in: the same window, same pid, is still pinned.
-    if !new_sign_in {
-        let same = |&(raw, pid): &(isize, u32)| win::is_window(Some(HWND(raw as *mut _))).as_bool() && pid_of(HWND(raw as *mut _)) == pid;
-        s.pinned.extend(pins.iter().filter(|p| same(p)).map(|&(raw, _)| raw));
-        // Still that window, still open: it still waits for its screen (spec 0016 AC-8).
-        let it = |raw: isize, pid: u32, fp: &Fp| {
-            let h = HWND(raw as *mut _);
-            same(&(raw, pid)) && crate::restore::app(h, pid) == fp.app && crate::restore::clean(&class_name(h)) == fp.class
-        };
-        for (raw, a, fp) in adopt_away {
-            if it(raw, a.pid, &fp) && s.monitors.contains_key(&a.home) {
-                if a.pinned {
-                    s.pinned.insert(raw);
-                }
-                s.away.insert(raw, a);
-            }
-        }
-        // Still held, under its screen even while that one is missing (spec 0039 AC-10).
-        for (id, ws, raw, pid, fp) in adopt_held {
-            if it(raw, pid, &fp) {
-                let m = mon_mut(s, &id);
-                let ws = home_ws(ws, m.held.len());
-                m.held[ws].push((raw, pid));
-            }
-        }
     }
-    if paused {
-        set_paused(s, true);
-        show_held_cloaked(s);
-        let n: usize = s.monitors.values().map(|m| m.held.iter().map(Vec::len).sum::<usize>()).sum();
-        info!("starting paused: {n} window(s) kept on their workspaces");
-    }
-    if restoring != Restoring::No {
-        // A new sign in: every saved handle is dead. A resume: only the cut entries are left.
-        if new_sign_in {
-            adopt.clear();
-        }
-        let cut = |(e, cut): (Entry, bool)| (new_sign_in || cut).then_some(e);
-        let all = hidden.into_iter().filter_map(cut).chain(visible).chain(pinned.into_iter().filter_map(cut)).chain(aways.into_iter().filter_map(cut));
-        // An app with a rule goes by its rule, not by restore (spec 0027 AC-11), and one des-k
-        // leaves alone isn't placed at all (spec 0041 AC-4).
-        let (ruled, saved): (Vec<Entry>, Vec<Entry>) =
-            all.partition(|e| crate::apps::key_from(&e.fp.app).is_some_and(|key| st.alone.contains(&key) || st.apps.iter().any(|(k, _)| *k == key)));
-        let by_rule = if ruled.is_empty() { String::new() } else { format!(" ({} more left to their app's rule or left alone)", ruled.len()) };
-        info!("restore: {} {} saved window(s){by_rule}, matching for {} min", if new_sign_in { "new sign in," } else { "resuming," }, saved.len(), st.restore_minutes);
-        s.restore = Some(Restore {
-            pending: (0..saved.len()).collect(),
-            saved,
-            resolved: HashSet::new(),
-            unclear_logged: HashSet::new(),
-            cache: HashMap::new(),
-            deadline: Instant::now() + Duration::from_secs(st.restore_minutes as u64 * 60),
-            hidden: 0,
-            kept: 0,
-        });
-    }
-
-    if !adopt.is_empty() {
-        let (Ok(shell), Ok(vdm)) = (Shell::new(), win::co_create_instance::<IVirtualDesktopManager>(&VirtualDesktopManager, CLSCTX_ALL)) else {
-            warn!("shell unavailable, saved layout not loaded");
-            return restoring;
-        };
-        let (mut kept, mut shown, mut stuck) = (0, 0, 0);
-        let mut fold_now = HashSet::new();
-        for (dev, ws, raw, pid) in adopt {
-            let h = HWND(raw as *mut _);
-            let on_current = win::is_window_on_current_virtual_desktop(&vdm, h).is_ok_and(|b| b.as_bool());
-            if !(win::is_window(Some(h)).as_bool() && pid_of(h) == pid && cloaked(h) == 2 && on_current) {
-                continue; // closed, reused handle, or not hidden by us any more
-            }
-            match s.monitors.get_mut(&dev) {
-                Some(m) if present.contains(&dev) && ws < m.hidden.len() && m.active != ws => {
-                    m.hidden[ws].push(raw);
-                    crate::cloak::adopt(h);
-                    kept += 1;
-                }
-                // A remembered screen not plugged in: folded below, as at an unplug (spec 0016).
-                Some(m) if !present.contains(&dev) && ws < m.hidden.len() => {
-                    m.hidden[ws].push(raw);
-                    crate::cloak::adopt(h);
-                    kept += 1;
-                    fold_now.insert(dev);
-                }
-                _ => match shell.hide(h, false) {
-                    Ok(()) => shown += 1,
-                    Err(e) => {
-                        // Still hidden: tracked, so a switch, quit or screen check tries again.
-                        // On an unknown layout the one line below says it (spec 0030 AC-10).
-                        if crate::cloak::unknown() {
-                            stuck += 1;
-                        } else {
-                            error!("could not show saved window {raw:#x}: {e}, kept to try again");
-                        }
-                        let m = mon_mut(s, &dev);
-                        let ws = ws.min(m.hidden.len() - 1);
-                        m.hidden[ws].push(raw);
-                        crate::cloak::adopt(h);
-                    }
-                },
-            }
-        }
-        if crate::cloak::unknown() && kept + stuck > 0 {
-            error!("loaded saved layout: {} an earlier des-k hid stay hidden, this Windows' layout is unknown: signing out and in shows them", words(kept + stuck));
-        } else {
-            info!("loaded saved layout: {kept} hidden window(s) adopted, {shown} shown again");
-        }
-        // At start: the log says it, no note.
-        for id in fold_now {
-            fold(s, &id, &mut Vec::new());
-        }
-    }
-    if !s.away.is_empty() {
-        info!("loaded saved layout: {} wait for a screen not plugged in", words(s.away.len()));
-    }
-    if !s.pinned.is_empty() {
-        info!("loaded saved layout: {} pinned window(s)", s.pinned.len());
-    }
-    save(s);
-    restoring
 }
 
-/// One restore step, every half second while a restore runs (spec 0003): hide each
-/// reopened window it recognizes back into its saved workspace. Returns whether the
-/// restore is still running.
-pub fn restore_tick() -> bool {
-    let mut guard = state();
-    let s = &mut *guard;
-    // Paused: a matched window is held on its workspace instead of hidden (spec 0039 AC-10).
-    let hold = !hiding_allowed(s);
-    let Some(r) = s.restore.as_mut() else { return false };
-    // A restore only hides, so on a layout des-k does not know it ends here (spec 0030 AC-6).
-    if Instant::now() >= r.deadline || r.pending.is_empty() || crate::cloak::unknown() {
-        finish_restore(s);
-        return false;
+fn adopt_what_is_still_the_same_window(state: &mut State, pinned_to_adopt: &[(RawWindow, Pid)], away_to_adopt: Vec<(RawWindow, Away, Fp)>, held_to_adopt: Vec<(ScreenId, usize, RawWindow, Pid, Fp)>) {
+    state.pinned.extend(pinned_to_adopt.iter().filter(|&&(raw, pid)| still_open_as(raw, pid)).map(|&(raw, _)| raw));
+    let same_window = |raw: RawWindow, pid: Pid, fp: &Fp| {
+        let window = HWND(raw as *mut _);
+        still_open_as(raw, pid) && crate::restore::app(window, pid) == fp.app && crate::restore::clean(&class_name(window)) == fp.class
+    };
+    for (raw, away, fp) in away_to_adopt {
+        if same_window(raw, away.pid, &fp) && state.monitors.contains_key(&away.home) {
+            if away.pinned {
+                state.pinned.insert(raw);
+            }
+            state.away.insert(raw, away);
+        }
     }
-    let Ok(shell) = Shell::new() else { return true }; // explorer not up yet: next tick
-    let set = settings::get();
+    for (id, workspace, raw, pid, fp) in held_to_adopt {
+        if same_window(raw, pid, &fp) {
+            let monitor = monitor_mut(state, &id);
+            let workspace = home_ws(workspace, monitor.held.len());
+            monitor.held[workspace].push((raw, pid));
+        }
+    }
+}
 
-    // Bottom of z order first, like a switch, so nothing behind flashes.
-    let mut left = Vec::new();
-    for h in app_windows().into_iter().rev() {
-        let key = (h.0 as isize, pid_of(h));
-        if r.resolved.contains(&key) {
+fn start_restore(state: &mut State, hidden: Vec<(Entry, bool)>, visible: Vec<Entry>, pinned: Vec<(Entry, bool)>, away: Vec<(Entry, bool)>, new_sign_in: bool, current: &settings::Settings) {
+    let still_to_match = |(entry, from_a_restore_cut_short): (Entry, bool)| (new_sign_in || from_a_restore_cut_short).then_some(entry);
+    let all = hidden.into_iter().filter_map(still_to_match).chain(visible).chain(pinned.into_iter().filter_map(still_to_match)).chain(away.into_iter().filter_map(still_to_match));
+    let (by_rule_or_left_alone, saved): (Vec<Entry>, Vec<Entry>) =
+        all.partition(|entry| crate::apps::key_from(&entry.fp.app).is_some_and(|key| current.alone.contains(&key) || current.apps.iter().any(|(rule_key, _)| *rule_key == key)));
+    let by_rule = if by_rule_or_left_alone.is_empty() { String::new() } else { format!(" ({} more left to their app's rule or left alone)", by_rule_or_left_alone.len()) };
+    info!("restore: {} {} saved window(s){by_rule}, matching for {} min", if new_sign_in { "new sign in," } else { "resuming," }, saved.len(), current.restore_minutes);
+    state.running_restore = Some(Restore {
+        pending: (0..saved.len()).collect(),
+        saved,
+        resolved: HashSet::new(),
+        unclear_logged: HashSet::new(),
+        app_and_class: HashMap::new(),
+        deadline: Instant::now() + Duration::from_secs(current.restore_minutes as u64 * 60),
+        hidden: 0,
+        kept: 0,
+    });
+}
+
+fn adopt_hidden(state: &mut State, hidden_to_adopt: Vec<(ScreenId, usize, RawWindow, Pid)>, present: &HashSet<ScreenId>) -> bool {
+    let (Ok(shell), Ok(desktop_manager)) = (Shell::new(), win::co_create_instance::<IVirtualDesktopManager>(&VirtualDesktopManager, CLSCTX_ALL)) else {
+        warn!("shell unavailable, saved layout not loaded");
+        return false;
+    };
+    let (mut kept, mut shown, mut stuck) = (0, 0, 0);
+    let mut fold_now = HashSet::new();
+    for (id, workspace, raw, pid) in hidden_to_adopt {
+        let window = HWND(raw as *mut _);
+        let on_this_windows_desktop = win::is_window_on_current_virtual_desktop(&desktop_manager, window).is_ok_and(|on| on.as_bool());
+        let still_hidden_by_des_k = still_open_as(raw, pid) && cloaked(window) == CLOAKED_BY_THE_SHELL && on_this_windows_desktop;
+        if !still_hidden_by_des_k {
             continue;
         }
-        let (app, class) = match r.cache.get(&key) {
-            Some(ac) => ac.clone(),
-            None => {
-                let ac = (crate::restore::app(h, key.1), crate::restore::clean(&class_name(h)));
-                // A Store window's app id may not be readable yet: ask again next tick.
-                if ac.0 != "applicationframehost.exe" {
-                    r.cache.insert(key, ac.clone());
-                }
-                ac
+        match state.monitors.get_mut(&id) {
+            Some(monitor) if present.contains(&id) && workspace < monitor.hidden.len() && monitor.active != workspace => {
+                monitor.hidden[workspace].push(raw);
+                crate::cloak::adopt_cloaked(window);
+                kept += 1;
             }
-        };
-        left.push((h, key, Fp { app, class, title: crate::restore::clean(&title(h)) }));
-    }
-
-    let mut changed = false;
-    // The windows this tick hides: listed and saved once, before any is cloaked (spec 0034 AC-1).
-    let mut plan: Vec<Hide> = Vec::new();
-    for pass in [1, 2] {
-        let mut rest = Vec::new();
-        for (h, key, fp) in left {
-            let i = match crate::restore::pick(&r.saved, &r.pending, &fp, pass) {
-                Pick::Take(i) => i,
-                Pick::Unclear if pass == 2 => {
-                    if r.unclear_logged.insert(key) {
-                        info!("restore: unclear match for {}, left visible", fp.app);
+            Some(monitor) if !present.contains(&id) && workspace < monitor.hidden.len() => {
+                monitor.hidden[workspace].push(raw);
+                crate::cloak::adopt_cloaked(window);
+                kept += 1;
+                fold_now.insert(id);
+            }
+            _ => match shell.uncloak(window) {
+                Ok(()) => shown += 1,
+                Err(e) => {
+                    if crate::cloak::layout_unknown() {
+                        stuck += 1;
+                    } else {
+                        error!("could not show saved window {raw:#x}: {e}, kept to try again");
                     }
-                    continue;
+                    let monitor = monitor_mut(state, &id);
+                    let workspace = workspace.min(monitor.hidden.len() - 1);
+                    monitor.hidden[workspace].push(raw);
+                    crate::cloak::adopt_cloaked(window);
                 }
-                _ => {
-                    rest.push((h, key, fp));
-                    continue;
-                }
-            };
-            let use_up = |r: &mut Restore, why: &str| {
-                r.pending.retain(|&p| p != i);
-                r.resolved.insert(key);
-                r.kept += 1;
-                info!("restore: {} stays visible, {why}", fp.app);
-            };
-            let e = r.saved[i].clone();
-            let raw = h.0 as isize;
-            let here = s.present.iter().find(|p| p.id == e.dev).cloned();
-            // It was away, or its screen is remembered but not plugged in: it waits for that
-            // screen, and goes back when it comes (spec 0016 AC-10).
-            if let Some(spot) = e.spot
-                && (e.away || here.is_none())
-                && let Some(home) = s.monitors.get(&e.dev)
-            {
-                let (home_active, name, from) = (home.active, home.name.clone(), home.area);
-                let count = set.count_for(&e.dev);
-                let ws = home_ws(e.ws.unwrap_or(home_active), count);
-                let main = s.present.iter().find(|p| p.primary).cloned();
-                if e.pin {
-                    s.pinned.insert(raw);
-                }
-                s.away.insert(raw, Away { home: e.dev.clone(), ws, spot, pinned: e.pin, pid: key.1 });
-                r.pending.retain(|&p| p != i);
-                if !hold
-                    && here.is_none()
-                    && !(e.pin || e.ws.is_none() || ws == home_active)
-                    && let Some(main) = main
-                {
-                    let to = Spot { rect: remap(from, main.area, spot.rect), state: spot.state };
-                    // The same workspace on the main display, or its last (spec 0040 AC-7).
-                    let on_main = fold_ws(ws, set.count_for(&main.id));
-                    if s.monitors.entry(main.id.clone()).or_insert_with(|| Monitor::of(&main)).active != on_main {
-                        // Moved once hidden, so it never crosses screens where you can see it.
-                        plan.push(Hide { h, key, i, app: fp.app.clone(), to: (main.id.clone(), on_main), then: After::Away { put: to, name, ws, count } });
-                        continue;
-                    }
-                    if !hung(h)
-                        && let Err(err) = put(h, to)
-                    {
-                        warn!("restore: could not place {}: {err}", fp.app);
-                    }
-                }
-                r.resolved.insert(key);
-                r.kept += 1;
-                changed = true;
-                info!("restore: {} waits for {name}, workspace {}/{count}", fp.app, ws + 1);
-                continue;
-            }
-            if e.pin {
-                s.pinned.insert(raw);
-                use_up(r, "pinned to every workspace, as before the restart");
-                continue;
-            }
-            let (dev, Some(ws)) = (e.dev, e.ws) else {
-                use_up(r, "as before the restart");
-                continue;
-            };
-            let Some(p) = here else {
-                use_up(r, &format!("{dev} is not connected"));
-                continue;
-            };
-            let m = s.monitors.entry(dev.clone()).or_insert_with(|| Monitor::of(&p));
-            let count = set.count_for(&dev);
-            match () {
-                _ if ws >= count => use_up(r, &format!("workspace {} no longer exists", ws + 1)),
-                _ if m.active == ws => use_up(r, &format!("{dev} already shows workspace {}", ws + 1)),
-                // Apps often open on the main screen and move a moment later.
-                _ if device_name(win::monitor_from_window(h, MONITOR_DEFAULTTONEAREST)) != p.device => {}
-                _ if hold => {
-                    r.pending.retain(|&p| p != i);
-                    r.resolved.insert(key);
-                    r.hidden += 1;
-                    m.held[ws].push((raw, key.1));
-                    changed = true;
-                    info!("restore: {} held for {dev} workspace {}/{count} while paused", fp.app, ws + 1);
-                }
-                _ => {
-                    r.pending.retain(|&p| p != i);
-                    plan.push(Hide { h, key, i, app: fp.app.clone(), to: (dev.clone(), ws), then: After::Home { was_fg: win::get_foreground_window() == h } });
-                }
-            }
-        }
-        left = rest;
-    }
-
-    let list: Vec<(String, usize, isize)> = plan.iter().map(|p| (p.to.0.clone(), p.to.1, p.h.0 as isize)).collect();
-    if list_then_save(s, &list).is_err() {
-        // Nothing hidden, nothing used up: a later tick tries again (spec 0034 AC-2).
-        for p in &plan {
-            unplan(s, p);
-        }
-        plan.clear();
-    }
-    for p in plan {
-        let raw = p.h.0 as isize;
-        // A brand new window fails to cloak for a moment: nothing used up, next tick retries.
-        if shell.hide(p.h, true).is_err() {
-            // The cloak can work and only the taskbar step fail: undo it, or nothing tracks it.
-            if cloaked(p.h) != 0 {
-                let _ = shell.hide(p.h, false);
-            }
-            // One that may still be cloaked stays listed, as hidden (AGENTS.md).
-            if cloaked(p.h) == 0 {
-                unlist(s, raw);
-                unplan(s, &p);
-                changed = true;
-                continue;
-            }
-        }
-        #[cfg(feature = "drill")]
-        crate::drill::at(crate::drill::Stop::KillMidRestore);
-        s.restored.retain(|_, t| t.elapsed() < RESTORED_IGNORE);
-        s.restored.insert(raw, Instant::now());
-        let r = s.restore.as_mut().expect("this tick's restore");
-        r.resolved.insert(p.key);
-        changed = true;
-        let (dev, ws) = p.to;
-        match p.then {
-            After::Home { was_fg } => {
-                r.hidden += 1;
-                info!("restore: {} -> {dev} workspace {}/{}", p.app, ws + 1, set.count_for(&dev));
-                if was_fg {
-                    let mon = win::monitor_from_window(p.h, MONITOR_DEFAULTTONEAREST);
-                    let next = app_windows_on(mon).first().copied().unwrap_or(win::get_shell_window());
-                    let _ = win::set_foreground_window(next);
-                    if win::get_foreground_window() != next {
-                        warn!("restore: could not move focus");
-                    }
-                }
-            }
-            After::Away { put: to, name, ws, count } => {
-                r.kept += 1;
-                if !hung(p.h)
-                    && let Err(err) = put(p.h, to)
-                {
-                    warn!("restore: could not place {}: {err}", p.app);
-                }
-                info!("restore: {} waits for {name}, workspace {}/{count}", p.app, ws + 1);
-            }
+            },
         }
     }
-    let r = s.restore.as_ref().expect("this tick's restore");
-    if r.pending.is_empty() {
-        finish_restore(s);
-        return false;
+    if crate::cloak::layout_unknown() && kept + stuck > 0 {
+        error!("loaded saved layout: {} an earlier des-k hid stay hidden, this Windows' layout is unknown: signing out and in shows them", words(kept + stuck));
+    } else {
+        info!("loaded saved layout: {kept} hidden window(s) adopted, {shown} shown again");
     }
-    if changed {
-        save(s);
+    for id in fold_now {
+        fold(state, &id, &mut Vec::new());
     }
     true
 }
 
-/// A window a restore tick hides (spec 0034 AC-1): listed on `to` (screen id, workspace) and its
-/// entry `i` out of `pending` before the one save, cloaked after.
-pub(super) struct Hide {
-    pub(super) h: HWND,
-    pub(super) key: (isize, u32),
-    pub(super) i: usize,
+struct Unresolved {
+    window: HWND,
+    key: (RawWindow, Pid),
+    fp: Fp,
+}
+
+pub fn restore_tick() -> bool {
+    let mut guard = lock_state();
+    let state = &mut *guard;
+    let allowed = hiding_allowed(state);
+    let Some(restore) = state.running_restore.as_ref() else { return false };
+    if Instant::now() >= restore.deadline || restore.pending.is_empty() || crate::cloak::layout_unknown() {
+        finish_restore(state);
+        return false;
+    }
+    let Ok(shell) = Shell::new() else { return true };
+    let mut restore = state.running_restore.take().expect("this tick's restore");
+    let unresolved = unresolved_windows_bottom_first(&mut restore);
+    let (mut plan, mut changed) = match_windows_to_saved(state, &mut restore, unresolved, allowed.is_none());
+    state.running_restore = Some(restore);
+    let list: Vec<(String, usize, isize)> = plan.iter().map(|planned| (planned.onto.0.clone(), planned.onto.1, planned.window.0 as isize)).collect();
+    if list_then_save(state, &list).is_err() {
+        for planned in &plan {
+            unplan(state, planned);
+        }
+        plan.clear();
+    }
+    if let Some(allowed) = allowed {
+        changed |= !plan.is_empty();
+        for planned in plan {
+            hide_planned(state, &shell, allowed, planned);
+        }
+    }
+    let restore = state.running_restore.as_ref().expect("this tick's restore");
+    if restore.pending.is_empty() {
+        finish_restore(state);
+        return false;
+    }
+    if changed {
+        save(state);
+    }
+    true
+}
+
+fn unresolved_windows_bottom_first(restore: &mut Restore) -> Vec<Unresolved> {
+    let mut unresolved = Vec::new();
+    for window in app_windows().into_iter().rev() {
+        let key = (window.0 as isize, pid_of(window));
+        if restore.resolved.contains(&key) {
+            continue;
+        }
+        let (app, class) = match restore.app_and_class.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let read = (crate::restore::app(window, key.1), crate::restore::clean(&class_name(window)));
+                let store_app_id_not_read_yet = read.0 == "applicationframehost.exe";
+                if !store_app_id_not_read_yet {
+                    restore.app_and_class.insert(key, read.clone());
+                }
+                read
+            }
+        };
+        unresolved.push(Unresolved { window, key, fp: Fp { app, class, title: crate::restore::clean(&title(window)) } });
+    }
+    unresolved
+}
+
+fn match_windows_to_saved(state: &mut State, restore: &mut Restore, unresolved: Vec<Unresolved>, hold: bool) -> (Vec<PlannedHide>, bool) {
+    let (mut plan, mut changed) = (Vec::new(), false);
+    let mut left = unresolved;
+    for pass in [1, 2] {
+        let mut rest = Vec::new();
+        for window in left {
+            match crate::restore::pick(&restore.saved, &restore.pending, &window.fp, pass) {
+                Pick::Take(index) => changed |= place_matched(state, restore, window, index, hold, &mut plan),
+                Pick::Unclear if pass == 2 => {
+                    if restore.unclear_logged.insert(window.key) {
+                        info!("restore: unclear match for {}, left visible", window.fp.app);
+                    }
+                }
+                _ => rest.push(window),
+            }
+        }
+        left = rest;
+    }
+    (plan, changed)
+}
+
+fn place_matched(state: &mut State, restore: &mut Restore, unresolved: Unresolved, index: usize, hold: bool, plan: &mut Vec<PlannedHide>) -> bool {
+    let Unresolved { window, key, fp } = unresolved;
+    let use_up = |restore: &mut Restore, why: &str| {
+        restore.pending.retain(|&pending| pending != index);
+        restore.resolved.insert(key);
+        restore.kept += 1;
+        info!("restore: {} stays visible, {why}", fp.app);
+    };
+    let entry = restore.saved[index].clone();
+    let raw = window.0 as isize;
+    let here = state.present.iter().find(|screen| screen.id == entry.screen_id).cloned();
+    if let Some(spot) = entry.spot
+        && (entry.away || here.is_none())
+        && let Some(home) = state.monitors.get(&entry.screen_id)
+    {
+        let (home_active, name, home_area) = (home.active, home.name.clone(), home.last_work_area);
+        let count = settings::get().count_for(&entry.screen_id);
+        let workspace = home_ws(entry.ws.unwrap_or(home_active), count);
+        let main_display = state.present.iter().find(|screen| screen.primary).cloned();
+        if entry.pin {
+            state.pinned.insert(raw);
+        }
+        state.away.insert(raw, Away { home: entry.screen_id.clone(), ws: workspace, spot, pinned: entry.pin, pid: key.1 });
+        restore.pending.retain(|&pending| pending != index);
+        if !hold
+            && here.is_none()
+            && !(entry.pin || entry.ws.is_none() || workspace == home_active)
+            && let Some(main_display) = main_display
+        {
+            let onto_main = Spot { rect: remap(home_area, main_display.area, spot.rect), state: spot.state };
+            let main_workspace = fold_ws(workspace, settings::get().count_for(&main_display.id));
+            if state.monitors.entry(main_display.id.clone()).or_insert_with(|| Monitor::of_present(&main_display)).active != main_workspace {
+                plan.push(PlannedHide { window, key, entry_index: index, app: fp.app.clone(), onto: (main_display.id.clone(), main_workspace), then: After::Away { put: onto_main, name, ws: workspace, count } });
+                return false;
+            }
+            if !hung(window)
+                && let Err(err) = put(window, onto_main)
+            {
+                warn!("restore: could not place {}: {err}", fp.app);
+            }
+        }
+        restore.resolved.insert(key);
+        restore.kept += 1;
+        info!("restore: {} waits for {name}, workspace {}/{count}", fp.app, workspace + 1);
+        return true;
+    }
+    if entry.pin {
+        state.pinned.insert(raw);
+        use_up(restore, "pinned to every workspace, as before the restart");
+        return false;
+    }
+    let (screen_id, Some(workspace)) = (entry.screen_id, entry.ws) else {
+        use_up(restore, "as before the restart");
+        return false;
+    };
+    let Some(screen) = here else {
+        use_up(restore, &format!("{screen_id} is not connected"));
+        return false;
+    };
+    let monitor = state.monitors.entry(screen_id.clone()).or_insert_with(|| Monitor::of_present(&screen));
+    let count = settings::get().count_for(&screen_id);
+    let still_on_another_screen = device_name(win::monitor_from_window(window, MONITOR_DEFAULTTONEAREST)) != screen.device;
+    match () {
+        _ if workspace >= count => use_up(restore, &format!("workspace {} no longer exists", workspace + 1)),
+        _ if monitor.active == workspace => use_up(restore, &format!("{screen_id} already shows workspace {}", workspace + 1)),
+        _ if still_on_another_screen => {}
+        _ if hold => {
+            restore.pending.retain(|&pending| pending != index);
+            restore.resolved.insert(key);
+            restore.hidden += 1;
+            monitor.held[workspace].push((raw, key.1));
+            info!("restore: {} held for {screen_id} workspace {}/{count} while paused", fp.app, workspace + 1);
+            return true;
+        }
+        _ => {
+            restore.pending.retain(|&pending| pending != index);
+            plan.push(PlannedHide { window, key, entry_index: index, app: fp.app.clone(), onto: (screen_id.clone(), workspace), then: After::Home { was_focused: win::get_foreground_window() == window } });
+        }
+    }
+    false
+}
+
+fn hide_planned(state: &mut State, shell: &Shell, allowed: HidingAllowed, planned: PlannedHide) {
+    let raw = planned.window.0 as isize;
+    if allowed.hide(shell, planned.window).is_err() && shown_after_failed_hide(shell, planned.window) {
+        unlist(state, raw);
+        unplan(state, &planned);
+        return;
+    }
+    #[cfg(feature = "drill")]
+    crate::drill::at(crate::drill::Stop::KillMidRestore);
+    state.hidden_by_restore_at.retain(|_, at| at.elapsed() < IGNORE_FOCUS_OF_RESTORED_WINDOW_FOR);
+    state.hidden_by_restore_at.insert(raw, Instant::now());
+    let restore = state.running_restore.as_mut().expect("this tick's restore");
+    restore.resolved.insert(planned.key);
+    let (screen_id, workspace) = planned.onto;
+    match planned.then {
+        After::Home { was_focused } => {
+            restore.hidden += 1;
+            info!("restore: {} -> {screen_id} workspace {}/{}", planned.app, workspace + 1, settings::get().count_for(&screen_id));
+            if was_focused {
+                let hmonitor = win::monitor_from_window(planned.window, MONITOR_DEFAULTTONEAREST);
+                let next = app_windows_on(hmonitor).first().copied().unwrap_or(win::get_shell_window());
+                let _ = win::set_foreground_window(next);
+                if win::get_foreground_window() != next {
+                    warn!("restore: could not move focus");
+                }
+            }
+        }
+        After::Away { put: onto_main, name, ws, count } => {
+            restore.kept += 1;
+            if !hung(planned.window)
+                && let Err(err) = put(planned.window, onto_main)
+            {
+                warn!("restore: could not place {}: {err}", planned.app);
+            }
+            info!("restore: {} waits for {name}, workspace {}/{count}", planned.app, ws + 1);
+        }
+    }
+}
+
+pub(super) struct PlannedHide {
+    pub(super) window: HWND,
+    pub(super) key: (RawWindow, Pid),
+    pub(super) entry_index: usize,
     pub(super) app: String,
-    pub(super) to: (String, usize),
+    pub(super) onto: (ScreenId, usize),
     pub(super) then: After,
 }
 
-/// What follows a restore's cloak: home, on its own screen; or away, onto the main display's
-/// workspace while its screen is not plugged in, moved there once hidden.
 pub(super) enum After {
-    Home { was_fg: bool },
-    // `ws` of `count`: the home workspace it waits for, which the main display may lack (AC-7).
+    Home { was_focused: bool },
     Away { put: Spot, name: String, ws: usize, count: usize },
 }
 
-/// A planned restore hide that did not happen: its entry goes back to `pending` (in order, as
-/// it started), and an away one loses the record it was given, so a later tick retries. A
-/// pinned entry is never planned: it stays in view.
-pub(super) fn unplan(s: &mut State, p: &Hide) {
-    if let After::Away { .. } = p.then {
-        s.away.remove(&(p.h.0 as isize));
+pub(super) fn unplan(state: &mut State, planned: &PlannedHide) {
+    if let After::Away { .. } = planned.then {
+        state.away.remove(&(planned.window.0 as isize));
     }
-    let r = s.restore.as_mut().expect("this tick's restore");
-    let at = r.pending.partition_point(|&x| x < p.i);
-    r.pending.insert(at, p.i);
+    let restore = state.running_restore.as_mut().expect("this tick's restore");
+    let in_order = restore.pending.partition_point(|&pending| pending < planned.entry_index);
+    restore.pending.insert(in_order, planned.entry_index);
 }
 
-/// Unmatched entries are dropped: a window that reopens later is never hidden (AC-6).
-pub(super) fn finish_restore(s: &mut State) {
-    let Some(r) = s.restore.take() else { return };
-    info!("restore: done, {} hidden, {} kept visible, {} saved window(s) not matched", r.hidden, r.kept, r.pending.len());
-    save(s);
+pub(super) fn finish_restore(state: &mut State) {
+    let Some(restore) = state.running_restore.take() else { return };
+    info!("restore: done, {} hidden, {} kept visible, {} saved window(s) not matched", restore.hidden, restore.kept, restore.pending.len());
+    save(state);
 }
 
-// Tries left to hide every tracked window again after explorer restarted (resync).
-pub(super) static RESYNC: AtomicU32 = AtomicU32::new(0);
+pub(super) static RESYNC_TRIES_LEFT: AtomicU32 = AtomicU32::new(0);
 pub(super) const RESYNC_TRIES: u32 = 10;
 
-/// Explorer restarted (the tray heard TaskbarCreated): main's next 1 s check runs resync.
-/// Only a flag: the tray's message can arrive inside a call made under the state lock.
 pub fn resync_soon() {
-    RESYNC.store(RESYNC_TRIES, Ordering::Relaxed);
+    RESYNC_TRIES_LEFT.store(RESYNC_TRIES, Ordering::Relaxed);
 }
 
-/// After explorer restarts, its new taskbar can list des-k's hidden windows again, and their
-/// cloak may be gone with the old explorer. Hide every tracked window again: both steps do
-/// nothing to a window still hidden. One des-k could not hide and that is in view is dropped
-/// from its list (nothing hidden to lose); a failure on one still cloaked keeps it, and the
-/// whole pass runs again next second, RESYNC_TRIES times at most.
 pub fn resync() {
-    let tries = RESYNC.load(Ordering::Relaxed);
+    let tries = RESYNC_TRIES_LEFT.load(Ordering::Relaxed);
     if tries == 0 {
         return;
     }
-    RESYNC.store(tries - 1, Ordering::Relaxed);
-    // Paused: nothing is hidden again, not even a window a pause could not show (spec 0039).
-    if !hiding_allowed(&state()) {
-        RESYNC.store(0, Ordering::Relaxed);
+    RESYNC_TRIES_LEFT.store(tries - 1, Ordering::Relaxed);
+    let Some(allowed) = hiding_allowed(&lock_state()) else {
+        RESYNC_TRIES_LEFT.store(0, Ordering::Relaxed);
         return;
-    }
-    // Nothing to hide again on a layout des-k does not know; the listed stay listed (spec 0030 AC-6).
-    if crate::cloak::unknown() {
-        RESYNC.store(0, Ordering::Relaxed);
+    };
+    if crate::cloak::layout_unknown() {
+        RESYNC_TRIES_LEFT.store(0, Ordering::Relaxed);
         return info!("explorer restarted: hiding is off on this Windows, nothing hidden again");
     }
-    let Ok(shell) = Shell::new() else { return }; // explorer not up yet
-    let mut s = state();
+    let Ok(shell) = Shell::new() else { return };
+    let mut state = lock_state();
     let (mut hidden, mut failed, mut in_view) = (0, 0, 0);
-    for m in s.monitors.values_mut() {
-        for list in &mut m.hidden {
+    for monitor in state.monitors.values_mut() {
+        for list in &mut monitor.hidden {
             list.retain(|&raw| {
-                let h = HWND(raw as *mut _);
-                if !win::is_window(Some(h)).as_bool() {
+                let window = HWND(raw as *mut _);
+                if !win::is_window(Some(window)).as_bool() {
                     return false;
                 }
-                match shell.hide(h, true) {
+                match allowed.hide(&shell, window) {
                     Ok(()) => hidden += 1,
-                    Err(e) if cloaked(h) == 0 => {
+                    Err(e) if cloaked(window) == 0 => {
                         warn!("explorer restarted: could not hide {raw:#x} again ({e}), it stays in view");
                         in_view += 1;
                         return false;
@@ -619,9 +599,9 @@ pub fn resync() {
     }
     info!("explorer restarted: {hidden} hidden window(s) hidden again, {in_view} left in view, {failed} to try again");
     if failed == 0 {
-        RESYNC.store(0, Ordering::Relaxed);
+        RESYNC_TRIES_LEFT.store(0, Ordering::Relaxed);
     }
     if in_view > 0 {
-        save(&mut s);
+        save(&mut state);
     }
 }

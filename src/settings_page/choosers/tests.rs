@@ -1,11 +1,8 @@
-// Tests for the screens a chooser lists.
 use super::*;
 use crate::settings_page::tests::loaded;
 
-// The chooser lists every screen with a reason to be there: plugged in, remembered, or
-// named by a table des-k never saw; All screens always first.
 #[test]
-fn the_chooser_lists_every_known_screen() {
+fn the_chooser_lists_all_screens_first_then_plugged_in_remembered_and_unknown_screens() {
     let r = RECT { left: 0, top: 0, right: 10, bottom: 10 };
     let view = crate::ws::views::View {
         present: vec![crate::ws::views::Present { id: "DEL-1".into(), device: "DISPLAY2".into(), name: "DELL U2720Q".into(), windows_name: "DELL U2720Q".into(), full: r, work: r }],

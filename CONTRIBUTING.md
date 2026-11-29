@@ -36,8 +36,8 @@ cargo test render -- --ignored   # draws each window's states to PNGs under targ
 ## How the code is built
 
 [Where is the code?](https://canaangm.github.io/des-k/how-it-works.html#where-is-the-code) maps each file to what it owns.
-[The code page](https://canaangm.github.io/des-k/code.html#how-do-i-read-this-page) says why each `unsafe` call is sound. A file with no
-comments keeps one line above each `unsafe` block: a link to its section there. Every change keeps
+[The code page](https://canaangm.github.io/des-k/code.html#how-do-i-read-this-page) says why each `unsafe` call is sound. The code has no
+comments, only one line above each `unsafe` block: a link to its section there. Every change keeps
 these rules:
 
 - des-k only ever shows again the windows it hid itself. Every exit path (Quit, `--quit`, a

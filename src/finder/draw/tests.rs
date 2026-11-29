@@ -1,12 +1,10 @@
-// The drawing tests: how the place column cuts a workspace name and a screen.
 use super::*;
 use crate::ui::{LIGHT, fonts::Fonts};
 
-// Spec 0023 AC-8: the place column cuts the screen first, keeping a twin's " #n", drops it
-// before the name is cut, and never cuts " · unplugged"; one screen shows the name alone.
 #[test]
-fn a_place_keeps_the_name_whole_while_it_fits_alone() {
+fn a_place_cuts_the_screen_first_keeping_a_twins_number_and_never_cuts_unplugged() {
     let fonts = Fonts::new(1.0);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     let dc = unsafe { GetDC(None) };
     let c = Canvas::new(dc, false, 1.0, LIGHT, &fonts);
     let fits = |(a, b): &(String, String)| c.width(a, F::Small) + c.width(b, F::Small) <= SCREEN_W;
@@ -21,5 +19,6 @@ fn a_place_keeps_the_name_whole_while_it_fits_alone() {
     assert!(cut.0.starts_with("Reading list") && cut.0.ends_with('…') && cut.1 == " · unplugged" && fits(&cut), "{cut:?}");
     let alone = place("Quarterly planning and budget 26 and more", None, false);
     assert!(alone.0.ends_with('…') && alone.1.is_empty() && fits(&alone), "{alone:?}");
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     unsafe { ReleaseDC(None, dc) };
 }

@@ -1,49 +1,56 @@
-// The finder's drawing: each row's columns, its place and chip, the notes and the key line.
 use super::*;
-use super::rank::split_marks;
+use super::rank::split_matched_letters;
 
-/// One column of a row: `text` with the letters at `marks` in 600 and `mark` color, cut with …
-/// to `w` (DT_END_ELLIPSIS works on one font only).
-#[allow(clippy::too_many_arguments)]
-fn column(c: &Canvas, x: f32, y: f32, w: f32, text: &str, marks: &[usize], color: u32, mark: u32) {
+const LEAST_SCREEN_LETTERS_SHOWN: usize = 4;
+const KEY_CAP_SHADOW: f32 = 1.0;
+
+fn runs_of_matched_letters(text: &str, matched: &[usize]) -> Vec<(String, bool)> {
     let mut runs: Vec<(String, bool)> = vec![];
     for (i, ch) in text.chars().enumerate() {
-        let on = marks.binary_search(&i).is_ok();
+        let is_matched = matched.binary_search(&i).is_ok();
         match runs.last_mut() {
-            Some((t, b)) if *b == on => t.push(ch),
-            _ => runs.push((ch.to_string(), on)),
+            Some((run, run_is_matched)) if *run_is_matched == is_matched => run.push(ch),
+            _ => runs.push((ch.to_string(), is_matched)),
         }
     }
-    let font = |on: bool| if on { F::Bold } else { F::Body };
-    let total: f32 = runs.iter().map(|(t, on)| c.width(t, font(*on))).sum();
+    runs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_run_cut_with_ellipsis(c: &Canvas, x: f32, y: f32, right: f32, run: &str, font: F, ink: u32, color: u32) {
+    let chars: Vec<char> = run.chars().collect();
+    let first = |n: usize| chars[..n].iter().collect::<String>();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if x + c.width(&first(mid), font) <= right { lo = mid } else { hi = mid - 1 }
+    }
+    let kept = first(lo);
+    let kept = kept.trim_end();
+    c.text(x, y, ROW, kept, font, ink);
+    c.text(x + c.width(kept, font), y, ROW, "…", F::Body, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn column_with_matches_in_bold(c: &Canvas, x: f32, y: f32, w: f32, text: &str, matched: &[usize], color: u32, matched_color: u32) {
+    let runs = runs_of_matched_letters(text, matched);
+    let font = |is_matched: bool| if is_matched { F::Bold } else { F::Body };
+    let total: f32 = runs.iter().map(|(run, is_matched)| c.width(run, font(*is_matched))).sum();
     let room = if total <= w { w } else { w - c.width("…", F::Body) };
-    let mut cx = x;
-    for (t, on) in &runs {
-        let (f, ink) = (font(*on), if *on { mark } else { color });
-        let tw = c.width(t, f);
-        if cx + tw <= x + room {
-            c.text(cx, y, ROW, t, f, ink);
-            cx += tw;
+    let mut run_x = x;
+    for (run, is_matched) in &runs {
+        let (run_font, ink) = (font(*is_matched), if *is_matched { matched_color } else { color });
+        let run_w = c.width(run, run_font);
+        if run_x + run_w <= x + room {
+            c.text(run_x, y, ROW, run, run_font, ink);
+            run_x += run_w;
             continue;
         }
-        // The cut falls in this run: as many letters as fit, then the ….
-        let chars: Vec<char> = t.chars().collect();
-        let part = |n: usize| chars[..n].iter().collect::<String>();
-        let (mut lo, mut hi) = (0, chars.len());
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if cx + c.width(&part(mid), f) <= x + room { lo = mid } else { hi = mid - 1 }
-        }
-        let kept = part(lo);
-        let kept = kept.trim_end();
-        c.text(cx, y, ROW, kept, f, ink);
-        c.text(cx + c.width(kept, f), y, ROW, "…", F::Body, color);
-        return;
+        return draw_run_cut_with_ellipsis(c, run_x, y, x + room, run, run_font, ink, color);
     }
 }
 
-/// A screen's name and `then` cut to `w`: a twin's " #n" stays (AC-FND-3).
-fn fit_place(c: &Canvas, name: &str, then: &str, w: f32) -> String {
+fn fit_screen_keeping_twin_number(c: &Canvas, name: &str, then: &str, w: f32) -> String {
     let whole = format!("{name}{then}");
     if c.width(&whole, F::Small) <= w {
         return whole;
@@ -55,19 +62,14 @@ fn fit_place(c: &Canvas, name: &str, then: &str, w: f32) -> String {
     c.fit(base, F::Small, w - c.width(&end, F::Small)) + &end
 }
 
-/// A screen's name cut as `fit_place` cuts it, or nothing when fewer than 4 of its letters
-/// would show: a stub names no screen (spec 0023 handoff fitScreen).
-fn fit_screen(c: &Canvas, screen: &str, w: f32) -> String {
-    let cut = fit_place(c, screen, "", w);
+fn fit_screen_or_nothing(c: &Canvas, screen: &str, w: f32) -> String {
+    let cut = fit_screen_keeping_twin_number(c, screen, "", w);
     match cut.find('…') {
-        Some(i) if cut != screen && cut[..i].chars().count() < 4 => String::new(),
+        Some(i) if cut != screen && cut[..i].chars().count() < LEAST_SCREEN_LETTERS_SHOWN => String::new(),
         _ => cut,
     }
 }
 
-/// A named row's place column (spec 0023 AC-8): its workspace's name, then the rest,
-/// " · <screen>" when a screen is shown and " · unplugged" for one that left. Too wide: the
-/// screen is cut, then dropped, then the name is cut; " · unplugged" always stays.
 fn named_place(c: &Canvas, name: &str, screen: Option<&str>, unplugged: bool, w: f32) -> (String, String) {
     let tail = if unplugged { " · unplugged" } else { "" };
     if let Some(screen) = screen {
@@ -75,7 +77,7 @@ fn named_place(c: &Canvas, name: &str, screen: Option<&str>, unplugged: bool, w:
         if c.width(name, F::Small) + c.width(&rest, F::Small) <= w {
             return (name.to_string(), rest);
         }
-        let screen = fit_screen(c, screen, w - c.width(&format!("{name} · "), F::Small) - c.width(tail, F::Small));
+        let screen = fit_screen_or_nothing(c, screen, w - c.width(&format!("{name} · "), F::Small) - c.width(tail, F::Small));
         if !screen.is_empty() {
             return (name.to_string(), format!(" · {screen}{tail}"));
         }
@@ -83,37 +85,52 @@ fn named_place(c: &Canvas, name: &str, screen: Option<&str>, unplugged: bool, w:
     (c.fit_name(name, F::Small, w - c.width(tail, F::Small)), tail.to_string())
 }
 
-/// A row's workspace chip, its right edge at CHIP_RIGHT: full when the window is not hidden,
-/// soft (40%) when des-k hid it, a pin when pinned, a grey outline when its screen just left.
-fn chip(c: &Canvas, r: &Row, y: f32, chosen: bool, bg: u32) {
+fn chip(c: &Canvas, row: &Row, y: f32, chosen: bool, bg: u32) {
     let (b, hc) = (c.t.b, c.t.hc);
-    let wi = (r.workspace.max(1) - 1).min(8);
-    let color = b.ws[wi];
-    let (label, f) = if r.pinned { ("\u{E718}".to_string(), F::IconSmall) } else { (r.workspace.to_string(), F::SmallBold) };
-    let tw = c.width(&label, f);
-    let w = (tw + 10.0).max(20.0);
+    let ws_index = (row.workspace_number.max(1) - 1).min(8);
+    let color = b.ws[ws_index];
+    let (label, font) = if row.pinned { ("\u{E718}".to_string(), F::IconSmall) } else { (row.workspace_number.to_string(), F::SmallBold) };
+    let label_w = c.width(&label, font);
+    let w = (label_w + 10.0).max(20.0);
     let at = (CHIP_RIGHT - w, y + (ROW - 18.0) / 2.0, w, 18.0);
-    let full = r.on_screen && !r.unplugged;
-    let soft = !r.on_screen && !r.unplugged;
+    let full = row.on_screen && !row.unplugged;
+    let soft = !row.on_screen && !row.unplugged;
     let (fill, edge, ink) = match (hc, chosen) {
-        // High contrast: a full chip in Highlight, a soft one outlined; on the chosen row both
-        // turn to HighlightText, and an unplugged one is filled like a full one.
         (true, true) if soft => (bg, Some(b.on_acc), b.on_acc),
         (true, true) => (b.on_acc, None, b.acc),
-        (true, false) if full => (color, None, b.on_ws[wi]),
+        (true, false) if full => (color, None, b.on_ws[ws_index]),
         (true, false) if soft => (bg, Some(b.tx), b.tx),
         (true, false) => (bg, Some(b.tx3), b.tx2),
-        _ if full => (color, (b.ws_edge > 0.0).then(|| mix(color, 0, b.ws_edge)), b.on_ws[wi]),
+        _ if full => (color, (b.ws_edge > 0.0).then(|| mix(color, 0, b.ws_edge)), b.on_ws[ws_index]),
         _ if soft => (mix(b.card, color, 0.4), Some(mix(b.card, color, 0.7)), b.tx),
         _ => (bg, Some(b.tx3), b.tx2),
     };
     c.boxed(at, 4.0, fill, edge);
-    c.text(at.0 + (w - tw) / 2.0, at.1, 18.0, &label, f, ink);
+    c.text(at.0 + (w - label_w) / 2.0, at.1, 18.0, &label, font, ink);
 }
 
-fn row(c: &Canvas, s: &Session, r: &Row, y: f32, chosen: bool, hover: bool) {
+fn draw_chosen_bar_like_the_settings_side_list(c: &Canvas, y: f32) {
     let (b, hc) = (c.t.b, c.t.hc);
-    let closing = s.closing.contains(&r.hwnd);
+    c.fill_rr((ROW_X, y + 10.0, 3.0, 16.0), 1.5, op(if hc { b.on_acc } else { b.acc }));
+}
+
+fn draw_place(c: &Canvas, session: &Session, row: &Row, y: f32, closing: bool, ink: impl Fn(u32) -> u32) {
+    let b = c.t.b;
+    let (workspace_name, rest) = match () {
+        _ if closing => (String::new(), "Closing…".to_string()),
+        _ if !row.ws_name.is_empty() => named_place(c, &row.ws_name, (row.unplugged || session.present_screens > 1).then_some(row.screen_name.as_str()), row.unplugged, SCREEN_W),
+        _ if row.unplugged => (String::new(), fit_screen_keeping_twin_number(c, &row.screen_name, " · unplugged", SCREEN_W)),
+        _ if session.present_screens > 1 => (String::new(), fit_screen_keeping_twin_number(c, &row.screen_name, "", SCREEN_W)),
+        _ => (String::new(), String::new()),
+    };
+    let rest_x = SCREEN_RIGHT - c.width(&rest, F::Small);
+    c.text(rest_x - c.width(&workspace_name, F::Small), y, ROW, &workspace_name, F::Small, ink(b.tx));
+    c.text(rest_x, y, ROW, &rest, F::Small, ink(b.tx2));
+}
+
+fn draw_row(c: &Canvas, session: &Session, row: &Row, y: f32, chosen: bool, hover: bool) {
+    let (b, hc) = (c.t.b, c.t.hc);
+    let closing = session.closing.contains(&row.hwnd);
     let at = (ROW_X, y, ROW_W, ROW);
     let bg = match () {
         _ if chosen && hc => b.acc,
@@ -127,144 +144,145 @@ fn row(c: &Canvas, s: &Session, r: &Row, y: f32, chosen: bool, hover: bool) {
         c.fill_rr(at, 6.0, op(bg));
     }
     if chosen {
-        // The settings side list's bar.
-        c.fill_rr((ROW_X, y + 10.0, 3.0, 16.0), 1.5, op(if hc { b.on_acc } else { b.acc }));
+        draw_chosen_bar_like_the_settings_side_list(c, y);
     }
     let ink = |color: u32| if hc && chosen { b.on_acc } else { color };
-    // A window Ctrl+W was sent to fades until it goes.
-    let fade = |color: u32| if closing { mix(bg, color, 0.45) } else { color };
+    let fade_while_closing = |color: u32| if closing { mix(bg, color, 0.45) } else { color };
     let icon_y = y + (ROW - ICON) / 2.0;
-    c.icon(ROW_X + ROW_PAD, icon_y, ICON, r.icon);
+    c.icon(ROW_X + ROW_PAD, icon_y, ICON, row.icon);
     if closing {
         c.fill_rr((ROW_X + ROW_PAD, icon_y, ICON, ICON), 0.0, alpha(bg, 0.55));
     }
-    let (pm, tm) = split_marks(r);
-    column(c, PROGRAM_X, y, PROGRAM_W, &r.program, &pm, fade(ink(b.tx2)), fade(ink(b.tx)));
-    column(c, TITLE_X, y, TITLE_W, &r.title, &tm, fade(ink(b.tx)), fade(ink(b.tx)));
-    // The workspace's name in the text color, the rest grey, right aligned together.
-    let (name, place) = match () {
-        _ if closing => (String::new(), "Closing…".to_string()),
-        _ if !r.ws_name.is_empty() => named_place(c, &r.ws_name, (r.unplugged || s.screens > 1).then_some(r.place.as_str()), r.unplugged, SCREEN_W),
-        _ if r.unplugged => (String::new(), fit_place(c, &r.place, " · unplugged", SCREEN_W)),
-        _ if s.screens > 1 => (String::new(), fit_place(c, &r.place, "", SCREEN_W)),
-        _ => (String::new(), String::new()),
-    };
-    let place_x = SCREEN_RIGHT - c.width(&place, F::Small);
-    c.text(place_x - c.width(&name, F::Small), y, ROW, &name, F::Small, ink(b.tx));
-    c.text(place_x, y, ROW, &place, F::Small, ink(b.tx2));
+    let (program_letters, title_letters) = split_matched_letters(row);
+    column_with_matches_in_bold(c, PROGRAM_X, y, PROGRAM_W, &row.program, &program_letters, fade_while_closing(ink(b.tx2)), fade_while_closing(ink(b.tx)));
+    column_with_matches_in_bold(c, TITLE_X, y, TITLE_W, &row.title, &title_letters, fade_while_closing(ink(b.tx)), fade_while_closing(ink(b.tx)));
+    draw_place(c, session, row, y, closing, ink);
     if !closing {
-        chip(c, r, y, chosen, bg);
+        chip(c, row, y, chosen, bg);
     }
 }
 
-/// A key line item: its key caps, then what it does. Returns where it ends.
-fn key_item(c: &Canvas, x: f32, y: f32, keys: &[&str], label: &str, grey: bool) -> f32 {
+fn key_item(c: &Canvas, x: f32, y: f32, keys: &[&str], label: &str, greyed: bool) -> f32 {
     let b = c.t.b;
-    let fade = |color: u32| if grey { mix(b.band, color, 0.45) } else { color };
-    let ky = y + (FOOT - 20.0) / 2.0;
+    let fade = |color: u32| if greyed { mix(b.band, color, 0.45) } else { color };
+    let cap_y = y + (KEY_LINE - 20.0) / 2.0;
     let mut x = x;
-    for (i, k) in keys.iter().enumerate() {
+    for (i, key) in keys.iter().enumerate() {
         if i > 0 {
             x += 4.0;
         }
-        let tw = c.width(k, F::Small);
-        let w = (tw + 12.0).max(20.0);
-        c.fill_rr((x, ky + 1.0, w, 20.0), 4.0, op(fade(b.key_edge))); // its 1 px shadow below
-        c.boxed((x, ky, w, 20.0), 4.0, fade(b.key), Some(fade(b.key_edge)));
-        c.text(x + (w - tw) / 2.0, ky, 20.0, k, F::Small, fade(b.tx));
+        let key_w = c.width(key, F::Small);
+        let w = (key_w + 12.0).max(20.0);
+        c.fill_rr((x, cap_y + KEY_CAP_SHADOW, w, 20.0), 4.0, op(fade(b.key_edge)));
+        c.boxed((x, cap_y, w, 20.0), 4.0, fade(b.key), Some(fade(b.key_edge)));
+        c.text(x + (w - key_w) / 2.0, cap_y, 20.0, key, F::Small, fade(b.tx));
         x += w;
     }
     x += 8.0;
-    c.text(x, y, FOOT, label, F::Small, fade(b.tx2));
+    c.text(x, y, KEY_LINE, label, F::Small, fade(b.tx2));
     x + c.width(label, F::Small)
 }
 
-/// The whole finder at 0, 0. `typed` paints the search text and caret as the EDIT would, for
-/// the render tests; on screen the EDIT draws them itself.
-pub(super) fn draw(c: &Canvas, s: &Session, typed: Option<&str>) {
-    let (b, hc) = (c.t.b, c.t.hc);
-    let height = s.height();
-    c.fill_rr((0.0, 0.0, WIDTH, height), 0.0, op(b.card));
-    // The search box.
-    c.text(SIDE, 0.0, BOX - 1.0, "\u{E721}", F::Icon, b.tx2);
-    if let Some(n) = s.count() {
-        c.text(WIDTH - SIDE - c.width(&n, F::Small), 0.0, BOX - 1.0, &n, F::Small, b.tx2);
+fn draw_search_box(c: &Canvas, session: &Session, typed_for_render_tests: Option<&str>) {
+    let b = c.t.b;
+    c.text(SIDE_PADDING, 0.0, SEARCH_BOX - 1.0, "\u{E721}", F::Icon, b.tx2);
+    if let Some(count) = session.count_text() {
+        c.text(WIDTH - SIDE_PADDING - c.width(&count, F::Small), 0.0, SEARCH_BOX - 1.0, &count, F::Small, b.tx2);
     }
-    if let Some(q) = typed {
-        let y = (BOX - 1.0 - TEXT_H) / 2.0;
-        let caret = if q.is_empty() {
-            c.text(TEXT_X + 1.0, y, TEXT_H, PLACEHOLDER, F::Body, b.tx2);
-            TEXT_X
+    if let Some(query) = typed_for_render_tests {
+        let y = (SEARCH_BOX - 1.0 - SEARCH_TEXT_H) / 2.0;
+        let caret = if query.is_empty() {
+            c.text(SEARCH_TEXT_X + 1.0, y, SEARCH_TEXT_H, PLACEHOLDER, F::Body, b.tx2);
+            SEARCH_TEXT_X
         } else {
-            c.text(TEXT_X, y, TEXT_H, q, F::Body, b.tx);
-            TEXT_X + c.width(q, F::Body) + 1.0
+            c.text(SEARCH_TEXT_X, y, SEARCH_TEXT_H, query, F::Body, b.tx);
+            SEARCH_TEXT_X + c.width(query, F::Body) + 1.0
         };
-        c.fill_rr((caret, y, 1.0, TEXT_H), 0.0, op(b.tx));
+        c.fill_rr((caret, y, 1.0, SEARCH_TEXT_H), 0.0, op(b.tx));
     }
-    c.rule(0.0, BOX - 1.0, WIDTH, op(b.line));
-    // The list.
-    let top = BOX + LIST_PAD;
-    match s.empty_text() {
+    c.rule(0.0, SEARCH_BOX - 1.0, WIDTH, op(b.line));
+}
+
+fn draw_list(c: &Canvas, session: &Session) {
+    let b = c.t.b;
+    let top = SEARCH_BOX + LIST_PADDING;
+    match session.empty_text() {
         Some("No match") => {
             c.text(ROW_X + 40.0, top + 8.0, 20.0, "No match", F::Body, b.tx2);
             c.text(ROW_X + 40.0, top + 28.0, 16.0, "Windows on Windows' own desktops and paused Store apps aren't listed.", F::Small, b.tx2);
         }
-        Some(e) => c.text(ROW_X + 40.0, top, ROW, e, F::Body, b.tx2),
+        Some(empty) => c.text(ROW_X + 40.0, top, ROW, empty, F::Body, b.tx2),
         None => {}
     }
-    for (k, &(i, _)) in s.shown.iter().enumerate().skip(s.scroll).take(ROWS) {
-        row(c, s, &s.rows[i], top + (k - s.scroll) as f32 * ROW, k == s.selected, s.hover == Some(k));
+    for (k, &(i, _)) in session.shown.iter().enumerate().skip(session.scroll).take(ROWS) {
+        draw_row(c, session, &session.rows[i], top + (k - session.scroll) as f32 * ROW, k == session.selected, session.hover == Some(k));
     }
-    let n = s.shown.len();
-    if n > ROWS {
+    let shown = session.shown.len();
+    if shown > ROWS {
         let track = ROWS as f32 * ROW - 12.0;
-        let h = track * ROWS as f32 / n as f32;
-        let y = top + (track - h) * s.scroll as f32 / (n - ROWS) as f32;
-        c.fill_rr((WIDTH - 6.0, y, 3.0, h), 1.5, op(b.tx3));
+        let thumb_h = track * ROWS as f32 / shown as f32;
+        let thumb_y = top + (track - thumb_h) * session.scroll as f32 / (shown - ROWS) as f32;
+        c.fill_rr((WIDTH - 6.0, thumb_y, 3.0, thumb_h), 1.5, op(b.tx3));
     }
-    // The note.
-    if let Some(note) = s.note {
-        let (icon, line, under, warn) = note.words(&s.main);
-        let y = BOX + s.list_h();
-        c.boxed((8.0, y, WIDTH - 16.0, s.note_h() - 8.0), 6.0, b.bg, Some(b.line));
-        c.text(20.0, y + 8.0, 20.0, icon, F::Icon, if warn { b.warn } else { b.tx2 });
-        c.text(48.0, y + 8.0, 20.0, line, F::Bold, b.tx);
-        if let Some(u) = under {
-            c.text(48.0, y + 28.0, 16.0, &c.fit(&u, F::Small, WIDTH - 16.0 - 52.0), F::Small, b.tx2);
-        }
+}
+
+fn draw_note(c: &Canvas, session: &Session, note: Note) {
+    let b = c.t.b;
+    let NoteText { icon, line, grey_line_under, warns } = note.text(&session.main_display_name);
+    let y = SEARCH_BOX + session.list_h();
+    c.boxed((8.0, y, WIDTH - 16.0, session.note_h() - 8.0), 6.0, b.bg, Some(b.line));
+    c.text(20.0, y + 8.0, 20.0, icon, F::Icon, if warns { b.warn } else { b.tx2 });
+    c.text(48.0, y + 8.0, 20.0, line, F::Bold, b.tx);
+    if let Some(under) = grey_line_under {
+        c.text(48.0, y + 28.0, 16.0, &c.fit(&under, F::Small, WIDTH - 16.0 - 52.0), F::Small, b.tx2);
     }
-    // The key line; with no rows only Esc does anything.
-    let y = height - FOOT;
-    c.fill_rr((0.0, y, WIDTH, FOOT), 0.0, op(if hc { b.card } else { b.band }));
+}
+
+fn draw_key_line(c: &Canvas, session: &Session, height: f32) {
+    let (b, hc) = (c.t.b, c.t.hc);
+    let y = height - KEY_LINE;
+    c.fill_rr((0.0, y, WIDTH, KEY_LINE), 0.0, op(if hc { b.card } else { b.band }));
     c.rule(0.0, y, WIDTH, op(b.line));
-    let none = s.shown.is_empty();
-    let mut x = SIDE;
+    let only_esc_works = session.shown.is_empty();
+    let mut x = SIDE_PADDING;
     for (keys, label) in [(&["Enter"][..], "Go to"), (&["Shift", "Enter"][..], "Bring here"), (&["Ctrl", "W"][..], "Close window")] {
-        x = key_item(c, x, y, keys, label, none) + 20.0;
+        x = key_item(c, x, y, keys, label, only_esc_works) + 20.0;
     }
     let esc = key_item(&c.measuring(), 0.0, y, &["Esc"], "Cancel", false);
-    key_item(c, WIDTH - SIDE - esc, y, &["Esc"], "Cancel", false);
+    key_item(c, WIDTH - SIDE_PADDING - esc, y, &["Esc"], "Cancel", false);
+}
+
+pub(super) fn draw(c: &Canvas, session: &Session, typed_for_render_tests: Option<&str>) {
+    let b = c.t.b;
+    let height = session.height();
+    c.fill_rr((0.0, 0.0, WIDTH, height), 0.0, op(b.card));
+    draw_search_box(c, session, typed_for_render_tests);
+    draw_list(c, session);
+    if let Some(note) = session.note {
+        draw_note(c, session, note);
+    }
+    draw_key_line(c, session, height);
 }
 
 pub(super) fn paint(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        // Drawn off screen first: the list repaints on every key, and would flicker otherwise.
-        ui::canvas::buffered(hdc, 0, 0, rc.right, rc.bottom, |mem| {
-            SESSION.with_borrow(|s| {
-                if let Some(s) = s {
-                    let fonts = ui::fonts::fonts(s.scale);
-                    draw(&Canvas::new(mem, true, s.scale, ui::theme(), &fonts), s, None);
-                }
-            });
+    let mut paint = PAINTSTRUCT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+    let mut client = RECT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    ui::canvas::buffered(dc, 0, 0, client.right, client.bottom, |back| {
+        SESSION.with_borrow(|session| {
+            if let Some(session) = session {
+                let fonts = ui::fonts::fonts(session.scale);
+                draw(&Canvas::new(back, true, session.scale, ui::theme(), &fonts), session, None);
+            }
         });
-        let _ = EndPaint(hwnd, &ps);
-    }
+    });
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let _ = unsafe { EndPaint(hwnd, &paint) };
 }
-
 
 #[cfg(test)]
 mod tests;

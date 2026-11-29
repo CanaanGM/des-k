@@ -1,27 +1,3 @@
-// Low-level keyboard hook, on its own thread so slow cloaking never stalls input.
-// - The previous/next shortcuts from settings: swallowed, posted to the main thread as
-//   WM_APP (wparam = -1 / +1).
-// - The four send shortcuts: posted as WM_SEND (wparam = -1 / +1, lparam = 1 follow, 0 stay).
-//   A held send acts once (spec 0004).
-// - A digit 1 to 9 (number row or numpad) with a modifier set from settings: WM_JUMP, or
-//   WM_SEND_TO (wparam = index, lparam as WM_SEND). The lists above win (spec 0005).
-// - The finder shortcut: posted as WM_FINDER, once per press (spec 0007).
-// - The overview shortcut: posted as WM_OVERVIEW, once per press (spec 0010).
-// - The pin shortcut: posted as WM_PIN, once per press (spec 0014).
-// - The hints shortcut: posted as WM_HINTS, once per press (spec 0017).
-// - The back shortcut: posted as WM_BACK, once per press (spec 0024).
-// - The pause shortcut: posted as WM_PAUSE, once per press (spec 0039). While paused it is the
-//   only shortcut taken: every other key reaches Windows as if des-k were not running.
-// - Copilot key (sends LWin, LShift, F23): turned into Right Ctrl, unless settings turn it off.
-// - The keys and clicks touchpad gestures type (spec 0011).
-// - Recording for the settings page or the hints window: while on, every key is swallowed and
-//   none of the above fires; each first key down that is not a modifier goes to the main thread
-//   as WM_RECORDED (wparam = vk, lparam = modifier bits) (spec 0012 AC-7, spec 0017 AC-HNT-4).
-// - A watch: Windows silently removes a low level hook that answers too slowly, and then
-//   every shortcut goes to Windows. Raw input counts the keys too; keys it saw that the hook
-//   never did mean the hook is gone, and it is installed again. While one of des-k's own
-//   windows has focus, raw keyboard input is off: with it on, Windows skips this process's
-//   hook then, so Win+Tab over the overview opened Task View (tried 2026-11-07).
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::{
@@ -37,102 +13,99 @@ use windows::core::{PCWSTR, w};
 
 use crate::settings::{self, ALT, CTRL, Combo, SHIFT, WIN};
 
-const MAGIC: usize = 0x7064_6B73; // dwExtraInfo on our own injected input ("pdks")
-const VK_MASK: u16 = 0xE8; // unassigned vk: makes the shell think Win was combined, so no Start menu
-/// Thread message to the main thread: send the focused window one workspace over.
+const DES_K_INPUT_TAG: usize = 0x7064_6B73;
+const UNASSIGNED_KEY: u16 = 0xE8;
+const F23_FROM_THE_COPILOT_KEY: u16 = VK_F23.0;
+const LEFT_WIN: u16 = VK_LWIN.0;
+const LEFT_SHIFT: u16 = VK_LSHIFT.0;
+const EXTENDED_KEYS: [VIRTUAL_KEY; 12] = [VK_RCONTROL, VK_LWIN, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_INSERT, VK_DELETE];
+
 pub const WM_SEND: u32 = WM_APP + 3;
-/// Thread message: show workspace wparam (0 based) on the monitor under the mouse.
 pub const WM_JUMP: u32 = WM_APP + 4;
-/// Thread message: send the focused window to workspace wparam (0 based).
 pub const WM_SEND_TO: u32 = WM_APP + 5;
-/// Thread message: open or close the window finder.
 pub const WM_FINDER: u32 = WM_APP + 6;
-/// Thread message: open or close the workspace overview.
 pub const WM_OVERVIEW: u32 = WM_APP + 7;
-/// Thread message: the settings page's recorder got a key (spec 0012).
 pub const WM_RECORDED: u32 = WM_APP + 10;
-/// Thread message: pin or unpin the focused window (spec 0014).
 pub const WM_PIN: u32 = WM_APP + 12;
-/// Thread message: open, move or close the Shortcut hints window (spec 0017).
 pub const WM_HINTS: u32 = WM_APP + 14;
-/// Thread message: flip the screen under the mouse to the workspace it showed before (spec 0024).
-/// 17 and 18 are taken by `apps` (spec 0027).
 pub const WM_BACK: u32 = WM_APP + 19;
-/// Thread message: pause des-k, or resume it while paused (spec 0039).
 pub const WM_PAUSE: u32 = WM_APP + 20;
+
+const PREVIOUS: isize = -1;
+const NEXT: isize = 1;
+const FOLLOW: isize = 1;
+const STAY: isize = 0;
+
+const SWALLOW: bool = true;
+const PASS_ON: bool = false;
+
+const WATCH_CLASS: PCWSTR = w!("des-k-keys");
+const CHECK_HOOK_TIMER: usize = 1;
+const CHECK_HOOK_EVERY_MS: u32 = 5000;
+const RAW_KEYS_THAT_PROVE_THE_HOOK_GONE: u32 = 3;
+const WIN_DOWN_TRUSTED_FOR_MS: u32 = 5000;
+const GENERIC_DESKTOP_PAGE: u16 = 0x01;
+const KEYBOARD_USAGE: u16 = 0x06;
 
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 static RECORDING: AtomicBool = AtomicBool::new(false);
-/// Paused (spec 0039): mirrors `ws::State.paused`, written only by the main thread under the ws lock.
+static RECORDING_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// ws sets it with its own paused flag. Main thread.
 pub fn set_paused(on: bool) {
     PAUSED.store(on, Ordering::Relaxed);
 }
 
-/// Whether des-k is paused, readable from any thread without the ws lock.
 pub fn paused() -> bool {
     PAUSED.load(Ordering::Relaxed)
 }
-/// The window recording, which main sends WM_RECORDED on to; 0 while none is. Main thread.
-static OWNER: AtomicIsize = AtomicIsize::new(0);
 
-/// The settings page or the hints window turns recording on (`owner`, its window) and off.
-/// Only one records at a time: whoever starts cancels the other first, and an `off` from a
-/// window that no longer owns it changes nothing. Main thread.
-pub fn record(owner: HWND, on: bool) {
-    let me = owner.0 as isize;
+pub fn record(window: HWND, on: bool) {
+    let raw_window = window.0 as isize;
     if on {
-        OWNER.store(me, Ordering::Relaxed);
-    } else if OWNER.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        RECORDING_WINDOW.store(raw_window, Ordering::Relaxed);
+    } else if RECORDING_WINDOW.compare_exchange(raw_window, 0, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
     RECORDING.store(on, Ordering::Relaxed);
 }
 
-/// The window recording now, if any: main hands it WM_RECORDED.
 pub fn recording_window() -> Option<HWND> {
-    let h = OWNER.load(Ordering::Relaxed);
-    (h != 0).then_some(HWND(h as *mut _))
+    let raw_window = RECORDING_WINDOW.load(Ordering::Relaxed);
+    (raw_window != 0).then_some(HWND(raw_window as *mut _))
 }
 
 #[derive(Default)]
-struct State {
+struct CopilotKey {
     win_down: bool,
-    win_before: bool, // was LWin already down before the latest LWin down?
+    win_down_before_last_win_press: bool,
     shift_down: bool,
-    shift_before: bool,
-    copilot: bool,           // between the Copilot key's F23 down and its trailing LWin up
-    copilot_released: bool,  // its F23 up has been seen
+    shift_down_before_last_shift_press: bool,
+    pressing: bool,
+    f23_released: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WinProbe {
+    Watching,
+    FoundWinMissing,
+    Logged,
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::default();
-    static SEND_HELD: Cell<Option<u16>> = const { Cell::new(None) }; // the key of a send, finder or overview combo that is down
-    // Keys whose down the recorder swallowed: their repeats and up are swallowed too, even
-    // after recording ends, so Windows never sees half a key.
-    static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
-    // The watch: the hook, and key events each side saw since the last check.
+    static COPILOT_KEY: RefCell<CopilotKey> = RefCell::default();
+    static HELD_SHORTCUT_KEY: Cell<Option<u16>> = const { Cell::new(None) };
+    static KEYS_THE_RECORDER_OWNS: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
-    static HOOK_CALLS: Cell<u32> = const { Cell::new(0) };
-    static RAW_KEYS: Cell<u32> = const { Cell::new(0) };
-    // The watch window raw input goes to, and whether raw input is on now.
-    static WATCH: Cell<Option<HWND>> = const { Cell::new(None) };
-    static RAW_ON: Cell<bool> = const { Cell::new(false) };
-    // The probe (spec 0038 AC-15): when the hook let a Win key down through (its event time),
-    // and whether a key since found Windows' key state without it: 0 no, 1 yes, 2 logged.
-    static WIN_HEARD: Cell<Option<u32>> = const { Cell::new(None) };
-    static PROBE: Cell<u8> = const { Cell::new(0) };
+    static HOOK_EVENTS_SINCE_CHECK: Cell<u32> = const { Cell::new(0) };
+    static RAW_KEYS_SINCE_CHECK: Cell<u32> = const { Cell::new(0) };
+    static WATCH_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
+    static RAW_KEYS_ON: Cell<bool> = const { Cell::new(false) };
+    static WIN_LET_THROUGH_AT: Cell<Option<u32>> = const { Cell::new(None) };
+    static WIN_PROBE: Cell<WinProbe> = const { Cell::new(WinProbe::Watching) };
 }
 
-const WATCH_CLASS: PCWSTR = w!("des-k-keys");
-const WATCH_TIMER: usize = 1;
-const WATCH_MS: u32 = 5000;
-/// A Win down older than this proves nothing to the probe: its up may have gone unheard (Win L).
-const PROBE_MS: u32 = 5000;
-
-fn mod_of(vk: u16) -> u8 {
+fn modifier_bit(vk: u16) -> u8 {
     match VIRTUAL_KEY(vk) {
         VK_LWIN | VK_RWIN => WIN,
         VK_LCONTROL | VK_RCONTROL | VK_CONTROL => CTRL,
@@ -142,128 +115,135 @@ fn mod_of(vk: u16) -> u8 {
     }
 }
 
-/// Recording, or a key the recorder still owns: swallow it. The modifiers come from the keys
-/// it swallowed (Windows never saw those go down) plus any held from before recording.
+fn releasing_opens_a_menu(modifiers: u8) -> bool {
+    modifiers & (WIN | ALT) != 0
+}
+
+fn post_to_main(message: u32, wparam: usize, lparam: isize) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    unsafe {
+        let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), message, WPARAM(wparam), LPARAM(lparam));
+    }
+}
+
 fn recorder(vk: u16, up: bool) -> bool {
     let recording = RECORDING.load(Ordering::Relaxed);
-    SWALLOWED.with_borrow_mut(|keys| {
-        let i = vk as usize & 0xFF;
+    KEYS_THE_RECORDER_OWNS.with_borrow_mut(|owned| {
+        let slot = vk as usize & 0xFF;
         if up {
-            if keys[i] {
-                keys[i] = false;
-                return true;
+            if owned[slot] {
+                owned[slot] = false;
+                return SWALLOW;
             }
-            // Held from before recording: its up goes through, but a lone Win or Alt up would
-            // open Start or a menu bar.
-            if recording && mod_of(vk) & (WIN | ALT) != 0 {
-                send(&[(VK_MASK, false), (VK_MASK, true)]);
+            let went_down_before_recording = recording;
+            if went_down_before_recording && releasing_opens_a_menu(modifier_bit(vk)) {
+                tap_unassigned_key();
             }
-            return false;
+            return PASS_ON;
         }
-        if keys[i] {
-            return true; // a repeat
+        let is_repeat = owned[slot];
+        if is_repeat {
+            return SWALLOW;
         }
         if !recording {
-            return false;
+            return PASS_ON;
         }
-        keys[i] = true;
-        if mod_of(vk) == 0 {
-            let swallowed = keys.iter().enumerate().filter(|(_, down)| **down).fold(0, |m, (k, _)| m | mod_of(k as u16));
-            unsafe {
-                let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), WM_RECORDED, WPARAM(vk as usize), LPARAM((mods_held() | swallowed) as isize));
-            }
+        owned[slot] = true;
+        if modifier_bit(vk) == 0 {
+            let modifiers_windows_never_saw = owned.iter().enumerate().filter(|(_, down)| **down).fold(0, |bits, (key, _)| bits | modifier_bit(key as u16));
+            post_to_main(WM_RECORDED, vk as usize, (modifiers_held_now() | modifiers_windows_never_saw) as isize);
         }
-        true
+        SWALLOW
     })
 }
 
-/// The recorder while it is on or still owns this key, else the shortcuts.
-fn route(vk: u16, up: bool, st: &settings::Settings) -> bool {
-    if RECORDING.load(Ordering::Relaxed) || SWALLOWED.with_borrow(|keys| keys[vk as usize & 0xFF]) {
+fn route(vk: u16, up: bool, settings: &settings::Settings) -> bool {
+    if RECORDING.load(Ordering::Relaxed) || KEYS_THE_RECORDER_OWNS.with_borrow(|owned| owned[vk as usize & 0xFF]) {
         return recorder(vk, up);
     }
-    shortcut(vk, up, st)
+    shortcut(vk, up, settings)
 }
 
-/// One key event; `extra` is MAGIC for des-k's own input, 0 for a combo the hook should see.
-fn key(vk: u16, up: bool, extra: usize) -> INPUT {
+fn key_event(vk: u16, up: bool, tag: usize) -> INPUT {
     let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
-    // Without it the arrows and friends arrive as their numpad twins.
-    let extended = [VK_RCONTROL, VK_LWIN, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_INSERT, VK_DELETE];
-    if extended.iter().any(|e| e.0 == vk) {
+    if EXTENDED_KEYS.iter().any(|extended| extended.0 == vk) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: extra },
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: tag },
         },
     }
 }
 
-fn send(keys: &[(u16, bool)]) {
-    let inputs: Vec<INPUT> = keys.iter().map(|&(vk, up)| key(vk, up, MAGIC)).collect();
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+fn own_key(vk: u16, up: bool) -> INPUT {
+    key_event(vk, up, DES_K_INPUT_TAG)
 }
 
-/// Types VK_MASK, a key no app uses. Windows then counts des-k as the source of the last
-/// input and lets it move focus, which after a touchpad gesture it does not (spec 0011).
-pub fn mask() {
-    send(&[(VK_MASK, false), (VK_MASK, true)]);
+fn key_the_hook_hears(vk: u16, up: bool) -> INPUT {
+    key_event(vk, up, 0)
 }
 
-/// Presses `vks` in order and lets them go in reverse, as des-k's own input, so it goes
-/// straight to Windows: Win+S, the media keys (spec 0011).
-pub fn tap(vks: &[u16]) {
+fn send_inputs(inputs: &[INPUT]) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#input
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+}
+
+fn send_own_keys(keys: &[(u16, bool)]) {
+    let inputs: Vec<INPUT> = keys.iter().map(|&(vk, up)| own_key(vk, up)).collect();
+    send_inputs(&inputs);
+}
+
+fn tap_unassigned_key() {
+    send_own_keys(&[(UNASSIGNED_KEY, false), (UNASSIGNED_KEY, true)]);
+}
+
+pub fn let_des_k_move_focus() {
+    tap_unassigned_key();
+}
+
+pub fn tap_straight_to_windows(vks: &[u16]) {
     let keys: Vec<(u16, bool)> = vks.iter().map(|&vk| (vk, false)).chain(vks.iter().rev().map(|&vk| (vk, true))).collect();
-    send(&keys);
+    send_own_keys(&keys);
 }
 
-/// Types a combo as if you pressed it: untagged, so this hook sees it and a combo that is a
-/// des-k shortcut runs that shortcut (spec 0011). Win or Alt ones get VK_MASK before the
-/// modifiers go up, as the hook does, so neither Start nor a menu bar opens.
-pub fn combo(c: Combo) {
-    let mods: Vec<u16> = [(WIN, VK_LWIN), (CTRL, VK_LCONTROL), (ALT, VK_LMENU), (SHIFT, VK_LSHIFT)]
+pub fn type_as_if_you_pressed(combo: Combo) {
+    let modifiers: Vec<u16> = [(WIN, VK_LWIN), (CTRL, VK_LCONTROL), (ALT, VK_LMENU), (SHIFT, VK_LSHIFT)]
         .iter()
-        .filter(|(bit, _)| c.mods & bit != 0)
+        .filter(|(bit, _)| combo.mods & bit != 0)
         .map(|(_, vk)| vk.0)
         .collect();
-    let mut inputs: Vec<INPUT> = mods.iter().map(|&vk| key(vk, false, 0)).collect();
-    inputs.extend([key(c.vk, false, 0), key(c.vk, true, 0)]);
-    if c.mods & (WIN | ALT) != 0 {
-        inputs.extend([key(VK_MASK, false, MAGIC), key(VK_MASK, true, MAGIC)]);
+    let mut inputs: Vec<INPUT> = modifiers.iter().map(|&vk| key_the_hook_hears(vk, false)).collect();
+    inputs.extend([key_the_hook_hears(combo.vk, false), key_the_hook_hears(combo.vk, true)]);
+    if releasing_opens_a_menu(combo.mods) {
+        inputs.extend([own_key(UNASSIGNED_KEY, false), own_key(UNASSIGNED_KEY, true)]);
     }
-    inputs.extend(mods.iter().rev().map(|&vk| key(vk, true, 0)));
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    inputs.extend(modifiers.iter().rev().map(|&vk| key_the_hook_hears(vk, true)));
+    send_inputs(&inputs);
 }
 
-/// A middle button down and up wherever the pointer is (spec 0011).
 pub fn middle_click() {
     let click = |flags| INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: MAGIC, ..Default::default() } },
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: DES_K_INPUT_TAG, ..Default::default() } },
     };
-    unsafe { SendInput(&[click(MOUSEEVENTF_MIDDLEDOWN), click(MOUSEEVENTF_MIDDLEUP)], size_of::<INPUT>() as i32) };
+    send_inputs(&[click(MOUSEEVENTF_MIDDLEDOWN), click(MOUSEEVENTF_MIDDLEUP)]);
 }
 
-fn held(vk: VIRTUAL_KEY) -> bool {
+fn is_down_now(vk: VIRTUAL_KEY) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#input
     (unsafe { GetAsyncKeyState(vk.0 as i32) }) < 0
 }
 
-/// The modifiers held right now, either side. The Copilot key's injected Right Ctrl counts.
-fn mods_held() -> u8 {
-    let mut m = 0;
-    for (on, bit) in [(held(VK_LWIN) || held(VK_RWIN), WIN), (held(VK_CONTROL), CTRL), (held(VK_MENU), ALT), (held(VK_SHIFT), SHIFT)] {
-        if on {
-            m |= bit;
-        }
-    }
-    m
+fn modifiers_held_now() -> u8 {
+    [(is_down_now(VK_LWIN) || is_down_now(VK_RWIN), WIN), (is_down_now(VK_CONTROL), CTRL), (is_down_now(VK_MENU), ALT), (is_down_now(VK_SHIFT), SHIFT)]
+        .into_iter()
+        .filter(|(down, _)| *down)
+        .fold(0, |bits, (_, bit)| bits | bit)
 }
 
-/// The 0 based workspace of a number row or numpad digit 1 to 9. With Shift held, Windows
-/// turns numpad digits into navigation keys, so those never get here.
-fn digit(vk: u16) -> Option<usize> {
+fn workspace_of_digit(vk: u16) -> Option<usize> {
     match vk {
         v if (b'1' as u16..=b'9' as u16).contains(&v) => Some((v - b'1' as u16) as usize),
         v if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&v) => Some((v - VK_NUMPAD1.0) as usize),
@@ -271,286 +251,319 @@ fn digit(vk: u16) -> Option<usize> {
     }
 }
 
-/// What a pressed combo does: (message, wparam, lparam follow), or None for a key that is
-/// not des-k's. The lists first, in settings::LISTS order, then the digit sets in order, so a
-/// list holding one of a set's digits keeps it (spec 0012 AC-8). Modifiers must match exactly.
-fn decide(st: &settings::Settings, combo: Combo) -> Option<(u32, isize, isize)> {
-    // (list, message, wparam direction, lparam follow)
-    let all: [(&[Combo], u32, isize, isize); 12] = [
-        (&st.previous, WM_APP, -1, 0),
-        (&st.next, WM_APP, 1, 0),
-        (&st.back, WM_BACK, 0, 0),
-        (&st.send_previous, WM_SEND, -1, 1),
-        (&st.send_next, WM_SEND, 1, 1),
-        (&st.send_previous_stay, WM_SEND, -1, 0),
-        (&st.send_next_stay, WM_SEND, 1, 0),
-        (&st.finder, WM_FINDER, 0, 0),
-        (&st.overview, WM_OVERVIEW, 0, 0),
-        (&st.pin, WM_PIN, 0, 0),
-        (&st.hints, WM_HINTS, 0, 0),
-        (&st.pause, WM_PAUSE, 0, 0),
+fn decide(settings: &settings::Settings, combo: Combo) -> Option<(u32, isize, isize)> {
+    let lists: [(&[Combo], u32, isize, isize); 12] = [
+        (&settings.previous, WM_APP, PREVIOUS, 0),
+        (&settings.next, WM_APP, NEXT, 0),
+        (&settings.back, WM_BACK, 0, 0),
+        (&settings.send_previous, WM_SEND, PREVIOUS, FOLLOW),
+        (&settings.send_next, WM_SEND, NEXT, FOLLOW),
+        (&settings.send_previous_stay, WM_SEND, PREVIOUS, STAY),
+        (&settings.send_next_stay, WM_SEND, NEXT, STAY),
+        (&settings.finder, WM_FINDER, 0, 0),
+        (&settings.overview, WM_OVERVIEW, 0, 0),
+        (&settings.pin, WM_PIN, 0, 0),
+        (&settings.hints, WM_HINTS, 0, 0),
+        (&settings.pause, WM_PAUSE, 0, 0),
     ];
-    let sets = [(st.jump, WM_JUMP, 0), (st.send_to, WM_SEND_TO, 1), (st.send_to_stay, WM_SEND_TO, 0)];
-    all.iter().find(|(list, ..)| list.contains(&combo)).map(|&(_, msg, dir, follow)| (msg, dir, follow)).or_else(|| {
-        let i = digit(combo.vk)?;
-        sets.iter().find(|(set, ..)| *set == Some(combo.mods)).map(|&(_, msg, follow)| (msg, i as isize, follow))
+    let digit_sets = [(settings.jump, WM_JUMP, STAY), (settings.send_to, WM_SEND_TO, FOLLOW), (settings.send_to_stay, WM_SEND_TO, STAY)];
+    lists.iter().find(|(list, ..)| list.contains(&combo)).map(|&(_, message, direction, follow)| (message, direction, follow)).or_else(|| {
+        let workspace = workspace_of_digit(combo.vk)?;
+        digit_sets.iter().find(|(set, ..)| *set == Some(combo.mods)).map(|&(_, message, follow)| (message, workspace as isize, follow))
     })
 }
 
-/// A switch or send shortcut: act on key down, and swallow its down, repeats and up.
-fn shortcut(vk: u16, up: bool, st: &settings::Settings) -> bool {
-    // A held send acts once, even if a modifier is let go meanwhile: otherwise a held
-    // Win+Ctrl+Shift+Left would turn into Win+Ctrl+Left switches.
-    match SEND_HELD.get() {
+fn is_the_rest_of_a_held_shortcut(vk: u16, up: bool) -> bool {
+    match HELD_SHORTCUT_KEY.get() {
         Some(held) if held == vk => {
             if up {
-                SEND_HELD.set(None);
+                HELD_SHORTCUT_KEY.set(None);
             }
-            return true;
+            true
         }
-        // Any other key down ends it, so a missed key up (say after Win+L) costs one press at most.
-        Some(_) if !up => SEND_HELD.set(None),
-        _ => {}
+        Some(_) if !up => {
+            HELD_SHORTCUT_KEY.set(None);
+            false
+        }
+        _ => false,
     }
-    if digit(vk).is_none() && !settings::LISTS.iter().any(|l| st.list(l).iter().any(|c| c.vk == vk)) {
-        return false; // most keys: skip the modifier lookups
+}
+
+fn could_be_a_shortcut(vk: u16, settings: &settings::Settings) -> bool {
+    workspace_of_digit(vk).is_some() || settings::LISTS_IN_HOOK_ORDER.iter().any(|list| settings.list(list).iter().any(|combo| combo.vk == vk))
+}
+
+fn acts_once_per_press(message: u32) -> bool {
+    matches!(message, WM_SEND | WM_SEND_TO | WM_FINDER | WM_OVERVIEW | WM_PIN | WM_HINTS | WM_BACK | WM_PAUSE)
+}
+
+fn shortcut(vk: u16, up: bool, settings: &settings::Settings) -> bool {
+    if is_the_rest_of_a_held_shortcut(vk, up) {
+        return SWALLOW;
     }
-    let combo = Combo { mods: mods_held(), vk };
-    let Some((msg, wparam, follow)) = decide(st, combo) else {
-        return false;
+    if !could_be_a_shortcut(vk, settings) {
+        return PASS_ON;
+    }
+    let combo = Combo { mods: modifiers_held_now(), vk };
+    let Some((message, wparam, follow)) = decide(settings, combo) else {
+        return PASS_ON;
     };
-    if !taken(msg, PAUSED.load(Ordering::Relaxed)) {
-        return false;
+    if !des_k_takes(message, PAUSED.load(Ordering::Relaxed)) {
+        return PASS_ON;
     }
     if !up {
-        // Releasing Win alone opens Start, Alt alone opens an app's menu bar.
-        if combo.mods & (WIN | ALT) != 0 {
-            send(&[(VK_MASK, false), (VK_MASK, true)]);
+        if releasing_opens_a_menu(combo.mods) {
+            tap_unassigned_key();
         }
-        // A held finder, overview, pin, hints or pause key would toggle it over and over, and a
-        // held back key would flicker the screen between two workspaces (spec 0024 AC-5).
-        if matches!(msg, WM_SEND | WM_SEND_TO | WM_FINDER | WM_OVERVIEW | WM_PIN | WM_HINTS | WM_BACK | WM_PAUSE) {
-            SEND_HELD.set(Some(vk));
+        if acts_once_per_press(message) {
+            HELD_SHORTCUT_KEY.set(Some(vk));
         }
-        unsafe {
-            let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), msg, WPARAM(wparam as usize), LPARAM(follow));
-        }
+        post_to_main(message, wparam as usize, follow);
     }
-    true
+    SWALLOW
 }
 
-/// Whether des-k takes a shortcut that decided on `msg`: always, but while paused only the pause
-/// key, so Windows gets its own shortcuts back (spec 0039 AC-3).
-fn taken(msg: u32, paused: bool) -> bool {
-    !paused || msg == WM_PAUSE
+fn des_k_takes(message: u32, paused: bool) -> bool {
+    !paused || message == WM_PAUSE
 }
 
-/// true = swallow the event.
-fn handle(vk: u16, up: bool) -> bool {
-    // One read per key event: a save in between can never mix two versions (spec 0032 AC-3).
-    let st = settings::get();
-    if !st.copilot_as_right_ctrl {
-        return route(vk, up, &st);
-    }
-    STATE.with_borrow_mut(|s| {
-        // Copilot key in progress: its own LWin/LShift repeats and ups must not reach anyone.
-        if s.copilot {
-            match (vk, up) {
-                (0x86, false) => return true, // F23 repeat
-                (0x86, true) => {
-                    send(&[(VK_RCONTROL.0, true)]);
-                    s.copilot_released = true;
-                    return true;
-                }
-                (v, false) if v == VK_LWIN.0 || v == VK_LSHIFT.0 => return true,
-                (v, true) if v == VK_LSHIFT.0 && s.copilot_released => return true,
-                (v, true) if v == VK_LWIN.0 && s.copilot_released => {
-                    s.copilot = false;
-                    return true;
-                }
-                _ => return route(vk, up, &st), // e.g. Copilot as Ctrl, with Win+Left
-            }
-        }
-
+impl CopilotKey {
+    fn takes(&mut self, vk: u16, up: bool) -> bool {
         match (vk, up) {
-            (v, false) if v == VK_LWIN.0 => {
-                s.win_before = s.win_down;
-                s.win_down = true;
+            (F23_FROM_THE_COPILOT_KEY, false) => true,
+            (F23_FROM_THE_COPILOT_KEY, true) => {
+                send_own_keys(&[(VK_RCONTROL.0, true)]);
+                self.f23_released = true;
+                true
             }
-            (v, true) if v == VK_LWIN.0 => s.win_down = false,
-            (v, false) if v == VK_LSHIFT.0 => {
-                s.shift_before = s.shift_down;
-                s.shift_down = true;
+            (LEFT_WIN | LEFT_SHIFT, false) => true,
+            (LEFT_SHIFT, true) if self.f23_released => true,
+            (LEFT_WIN, true) if self.f23_released => {
+                self.pressing = false;
+                true
             }
-            (v, true) if v == VK_LSHIFT.0 => s.shift_down = false,
-            (0x86, false) => {
-                // The LWin/LShift downs just before this F23 came from the Copilot key.
-                // Release them unless they were already physically held.
-                let mut seq = vec![(VK_MASK, false), (VK_MASK, true)];
-                if !s.shift_before {
-                    seq.push((VK_LSHIFT.0, true));
-                    s.shift_down = false;
-                }
-                if !s.win_before {
-                    seq.push((VK_LWIN.0, true));
-                    s.win_down = false;
-                }
-                seq.push((VK_RCONTROL.0, false));
-                send(&seq);
-                // A recorder that swallowed those downs forgets them: the Copilot key counts
-                // as Ctrl held (the Right Ctrl just sent), not as Win+Shift (spec 0012 AC-7).
-                SWALLOWED.with_borrow_mut(|keys| {
-                    if !s.shift_before {
-                        keys[VK_LSHIFT.0 as usize] = false;
-                    }
-                    if !s.win_before {
-                        keys[VK_LWIN.0 as usize] = false;
-                    }
-                });
-                s.copilot = true;
-                s.copilot_released = false;
-                return true;
+            _ => false,
+        }
+    }
+
+    fn track_left_win_and_shift(&mut self, vk: u16, up: bool) {
+        match (vk, up) {
+            (LEFT_WIN, false) => {
+                self.win_down_before_last_win_press = self.win_down;
+                self.win_down = true;
             }
+            (LEFT_WIN, true) => self.win_down = false,
+            (LEFT_SHIFT, false) => {
+                self.shift_down_before_last_shift_press = self.shift_down;
+                self.shift_down = true;
+            }
+            (LEFT_SHIFT, true) => self.shift_down = false,
             _ => {}
         }
+    }
 
-        route(vk, up, &st)
+    fn turn_into_right_ctrl(&mut self) {
+        let shift_came_from_copilot = !self.shift_down_before_last_shift_press;
+        let win_came_from_copilot = !self.win_down_before_last_win_press;
+        let mut keys = vec![(UNASSIGNED_KEY, false), (UNASSIGNED_KEY, true)];
+        if shift_came_from_copilot {
+            keys.push((LEFT_SHIFT, true));
+            self.shift_down = false;
+        }
+        if win_came_from_copilot {
+            keys.push((LEFT_WIN, true));
+            self.win_down = false;
+        }
+        keys.push((VK_RCONTROL.0, false));
+        send_own_keys(&keys);
+        KEYS_THE_RECORDER_OWNS.with_borrow_mut(|owned| {
+            if shift_came_from_copilot {
+                owned[LEFT_SHIFT as usize] = false;
+            }
+            if win_came_from_copilot {
+                owned[LEFT_WIN as usize] = false;
+            }
+        });
+        self.pressing = true;
+        self.f23_released = false;
+    }
+}
+
+fn handle_key(vk: u16, up: bool) -> bool {
+    let settings = settings::get();
+    if !settings.copilot_as_right_ctrl {
+        return route(vk, up, &settings);
+    }
+    COPILOT_KEY.with_borrow_mut(|copilot| {
+        if copilot.pressing {
+            return if copilot.takes(vk, up) { SWALLOW } else { route(vk, up, &settings) };
+        }
+        copilot.track_left_win_and_shift(vk, up);
+        if (vk, up) == (F23_FROM_THE_COPILOT_KEY, false) {
+            copilot.turn_into_right_ctrl();
+            return SWALLOW;
+        }
+        route(vk, up, &settings)
     })
 }
 
-unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    HOOK_CALLS.set(HOOK_CALLS.get().wrapping_add(1));
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn on_key_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    HOOK_EVENTS_SINCE_CHECK.set(HOOK_EVENTS_SINCE_CHECK.get().wrapping_add(1));
     if code == HC_ACTION as i32 {
-        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
-        let up = matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP);
-        if k.dwExtraInfo != MAGIC {
-            let swallow = handle(k.vkCode as u16, up);
-            probe(k.vkCode as u16, up, swallow, k.time);
-            if swallow {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
+        let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+        if event.dwExtraInfo != DES_K_INPUT_TAG {
+            let swallowed = handle_key(event.vkCode as u16, up);
+            probe_win_key_state(event.vkCode as u16, up, swallowed, event.time);
+            if swallowed {
                 return LRESULT(1);
             }
         }
     }
-    unsafe { CallNextHookEx(None, code, wp, lp) }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// The probe (spec 0038 AC-15): remembers a Win down the hook let through, and on another key's
-/// down checks Windows' key state has it too. Not at the Win down itself: Windows updates its key
-/// state only after the hooks. Only flags it; the watch's timer writes the line, once per run.
-fn probe(vk: u16, up: bool, swallowed: bool, time: u32) {
-    if PROBE.get() != 0 {
+fn probe_win_key_state(vk: u16, up: bool, swallowed: bool, time: u32) {
+    if WIN_PROBE.get() != WinProbe::Watching {
         return;
     }
     if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
-        // A Win des-k swallowed (the Copilot key's) never reaches Windows' key state.
-        WIN_HEARD.set((!up && !swallowed).then_some(time));
-    } else if !up && win_unheard(WIN_HEARD.get(), time, || held(VK_LWIN) || held(VK_RWIN)) {
-        PROBE.set(1);
+        let win_down_let_through = !up && !swallowed;
+        WIN_LET_THROUGH_AT.set(win_down_let_through.then_some(time));
+    } else if !up && another_hook_took_win(WIN_LET_THROUGH_AT.get(), time, || is_down_now(VK_LWIN) || is_down_now(VK_RWIN)) {
+        WIN_PROBE.set(WinProbe::FoundWinMissing);
     }
 }
 
-/// Whether a Win down heard at `win_at`, less than `PROBE_MS` before `now`, is missing from
-/// Windows' key state (`win_held`): another app's hook took it after des-k's let it through.
-fn win_unheard(win_at: Option<u32>, now: u32, win_held: impl FnOnce() -> bool) -> bool {
-    win_at.is_some_and(|t| now.wrapping_sub(t) < PROBE_MS) && !win_held()
+fn another_hook_took_win(win_let_through_at: Option<u32>, now: u32, windows_has_win: impl FnOnce() -> bool) -> bool {
+    win_let_through_at.is_some_and(|at| now.wrapping_sub(at) < WIN_DOWN_TRUSTED_FOR_MS) && !windows_has_win()
 }
 
-/// Whether the hook looks removed: since the last check raw input saw a few key events and
-/// the hook none. A quiet keyboard says nothing either way.
-fn hook_gone(hook_calls: u32, raw_keys: u32) -> bool {
-    hook_calls == 0 && raw_keys >= 3
+fn windows_removed_the_hook(hook_events: u32, raw_keys: u32) -> bool {
+    hook_events == 0 && raw_keys >= RAW_KEYS_THAT_PROVE_THE_HOOK_GONE
 }
 
-fn install() -> windows::core::Result<HHOOK> {
-    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), Some(GetModuleHandleW(None)?.into()), 0) }
+fn install_hook() -> windows::core::Result<HHOOK> {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let module = unsafe { GetModuleHandleW(None) }?;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key_event), Some(module.into()), 0) }
 }
 
-unsafe extern "system" fn watch(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match m {
-        WM_INPUT => RAW_KEYS.set(RAW_KEYS.get().wrapping_add(1)),
-        WM_TIMER if wp.0 == WATCH_TIMER => {
-            if PROBE.get() == 1 {
-                PROBE.set(2);
-                info!("keys: the hook heard Win held, Windows' key state did not (another app's keyboard hook?)");
-            }
-            if hook_gone(HOOK_CALLS.take(), RAW_KEYS.take()) {
-                if let Some(old) = HOOK.take() {
-                    unsafe { let _ = UnhookWindowsHookEx(old); }
-                }
-                match install() {
-                    Ok(new) => {
-                        HOOK.set(Some(new));
-                        warn!("keyboard hook: Windows had removed it (it answered too slowly once), installed again");
-                    }
-                    Err(e) => error!("keyboard hook: Windows had removed it and it could not be installed again ({e}), trying again in {} s", WATCH_MS / 1000),
-                }
-            }
+fn reinstall_the_hook() {
+    if let Some(old) = HOOK.take() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+        unsafe {
+            let _ = UnhookWindowsHookEx(old);
+        }
+    }
+    match install_hook() {
+        Ok(new) => {
+            HOOK.set(Some(new));
+            warn!("keyboard hook: Windows had removed it (it answered too slowly once), installed again");
+        }
+        Err(error) => error!("keyboard hook: Windows had removed it and it could not be installed again ({error}), trying again in {} s", CHECK_HOOK_EVERY_MS / 1000),
+    }
+}
+
+fn check_the_hook() {
+    if WIN_PROBE.get() == WinProbe::FoundWinMissing {
+        WIN_PROBE.set(WinProbe::Logged);
+        info!("keys: the hook heard Win held, Windows' key state did not (another app's keyboard hook?)");
+    }
+    if windows_removed_the_hook(HOOK_EVENTS_SINCE_CHECK.take(), RAW_KEYS_SINCE_CHECK.take()) {
+        reinstall_the_hook();
+    }
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn on_watch_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_INPUT => RAW_KEYS_SINCE_CHECK.set(RAW_KEYS_SINCE_CHECK.get().wrapping_add(1)),
+        WM_TIMER if wparam.0 == CHECK_HOOK_TIMER => {
+            check_the_hook();
             return LRESULT(0);
         }
         _ => {}
     }
-    // WM_INPUT too: DefWindowProc frees what raw input allocated.
-    unsafe { DefWindowProcW(h, m, wp, lp) }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// The watch's message only window. Without it the hook still works, only unwatched: logged.
-fn start_watch() {
-    unsafe {
-        let Ok(module) = GetModuleHandleW(None) else { return };
-        let wc = WNDCLASSW { lpfnWndProc: Some(watch), hInstance: module.into(), lpszClassName: WATCH_CLASS, ..Default::default() };
-        RegisterClassW(&wc);
-        let hwnd = match CreateWindowExW(Default::default(), WATCH_CLASS, w!(""), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(module.into()), None) {
-            Ok(h) => h,
-            Err(e) => return warn!("keyboard hook: no watch window, a hook Windows removes stays gone: {e}"),
-        };
-        WATCH.set(Some(hwnd));
-        raw(!ours(GetForegroundWindow()));
-        // Out of context, so it comes through this thread's message loop.
-        if SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT).is_invalid() {
-            warn!("keyboard hook: no foreground hook, so Win+Tab over des-k's own windows goes to Windows");
-        }
-        SetTimer(Some(hwnd), WATCH_TIMER, WATCH_MS, None);
+fn start_watching_the_hook() {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return };
+    let class = WNDCLASSW { lpfnWndProc: Some(on_watch_message), hInstance: module.into(), lpszClassName: WATCH_CLASS, ..Default::default() };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    unsafe { RegisterClassW(&class) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    let created = unsafe { CreateWindowExW(Default::default(), WATCH_CLASS, w!(""), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(module.into()), None) };
+    let window = match created {
+        Ok(window) => window,
+        Err(error) => return warn!("keyboard hook: no watch window, a hook Windows removes stays gone: {error}"),
+    };
+    WATCH_WINDOW.set(Some(window));
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    count_raw_keys(!is_des_k_window(unsafe { GetForegroundWindow() }));
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    let foreground_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT) };
+    if foreground_hook.is_invalid() {
+        warn!("keyboard hook: no foreground hook, so Win+Tab over des-k's own windows goes to Windows");
     }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    unsafe { SetTimer(Some(window), CHECK_HOOK_TIMER, CHECK_HOOK_EVERY_MS, None) };
 }
 
-fn ours(h: HWND) -> bool {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    pid == unsafe { GetCurrentProcessId() }
+fn is_des_k_window(window: HWND) -> bool {
+    let mut process_id = 0;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    process_id == unsafe { GetCurrentProcessId() }
 }
 
-/// Raw keyboard input on or off. Off, the watch counts no keys, so it never calls the hook gone.
-fn raw(on: bool) {
-    let Some(hwnd) = WATCH.get() else { return };
-    if RAW_ON.get() == on {
+fn count_raw_keys(on: bool) {
+    let Some(window) = WATCH_WINDOW.get() else { return };
+    if RAW_KEYS_ON.get() == on {
         return;
     }
-    // INPUTSINK: keys arrive whatever window has focus. Keyboard: usage page 1, usage 6.
-    let rid = if on {
-        RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd }
+    let device = if on {
+        RAWINPUTDEVICE { usUsagePage: GENERIC_DESKTOP_PAGE, usUsage: KEYBOARD_USAGE, dwFlags: RIDEV_INPUTSINK, hwndTarget: window }
     } else {
-        RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() }
+        RAWINPUTDEVICE { usUsagePage: GENERIC_DESKTOP_PAGE, usUsage: KEYBOARD_USAGE, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() }
     };
-    match unsafe { RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32) } {
-        Ok(()) => RAW_ON.set(on),
-        Err(e) if on => warn!("keyboard hook: no raw input, a hook Windows removes stays gone: {e}"),
-        Err(e) => warn!("keyboard hook: raw input stays on, so des-k's own windows let Win+Tab through: {e}"),
+    // why unsafe: https://canaangm.github.io/des-k/code.html#input
+    match unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) } {
+        Ok(()) => RAW_KEYS_ON.set(on),
+        Err(error) if on => warn!("keyboard hook: no raw input, a hook Windows removes stays gone: {error}"),
+        Err(error) => warn!("keyboard hook: raw input stays on, so des-k's own windows let Win+Tab through: {error}"),
     }
 }
 
-unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
-    raw(!ours(h));
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
+    count_raw_keys(!is_des_k_window(window));
+}
+
+pub fn dispatch_this_threads_messages() {
+    let mut message = MSG::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        unsafe { DispatchMessageW(&message) };
+    }
 }
 
 pub fn spawn(main_thread: u32) {
     MAIN_THREAD.store(main_thread, Ordering::Relaxed);
-    std::thread::spawn(|| unsafe {
-        HOOK.set(Some(install().expect("keyboard hook")));
-        start_watch();
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            DispatchMessageW(&msg);
-        }
+    std::thread::spawn(|| {
+        HOOK.set(Some(install_hook().expect("keyboard hook")));
+        start_watching_the_hook();
+        dispatch_this_threads_messages();
     });
 }
 
@@ -559,80 +572,68 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
 
-    fn c(mods: u8, vk: u16) -> Combo {
+    fn combo(mods: u8, vk: u16) -> Combo {
         Combo { mods, vk }
     }
 
-    // The defaults the README promises: a wrong message here moves the wrong thing.
     #[test]
-    fn the_default_keys_do_what_the_readme_says() {
-        let s = Settings::default();
-        assert_eq!(decide(&s, c(WIN | CTRL, VK_LEFT.0)), Some((WM_APP, -1, 0)));
-        assert_eq!(decide(&s, c(WIN | CTRL | SHIFT, VK_RIGHT.0)), Some((WM_SEND, 1, 1)));
-        assert_eq!(decide(&s, c(WIN | CTRL | ALT, VK_LEFT.0)), Some((WM_SEND, -1, 0)));
-        assert_eq!(decide(&s, c(WIN, b'3' as u16)), Some((WM_JUMP, 2, 0)));
-        assert_eq!(decide(&s, c(WIN | SHIFT, VK_NUMPAD9.0)), Some((WM_SEND_TO, 8, 1)));
-        assert_eq!(decide(&s, c(WIN | CTRL, b'1' as u16)), Some((WM_SEND_TO, 0, 0)));
-        assert_eq!(decide(&s, c(WIN | CTRL, b'U' as u16)), Some((WM_PIN, 0, 0)));
-        assert_eq!(decide(&s, c(WIN, VK_BACK.0)), Some((WM_BACK, 0, 0)));
+    fn the_default_keys_do_what_the_readme_says_so_no_key_moves_the_wrong_thing() {
+        let settings = Settings::default();
+        assert_eq!(decide(&settings, combo(WIN | CTRL, VK_LEFT.0)), Some((WM_APP, PREVIOUS, 0)));
+        assert_eq!(decide(&settings, combo(WIN | CTRL | SHIFT, VK_RIGHT.0)), Some((WM_SEND, NEXT, FOLLOW)));
+        assert_eq!(decide(&settings, combo(WIN | CTRL | ALT, VK_LEFT.0)), Some((WM_SEND, PREVIOUS, STAY)));
+        assert_eq!(decide(&settings, combo(WIN, b'3' as u16)), Some((WM_JUMP, 2, STAY)));
+        assert_eq!(decide(&settings, combo(WIN | SHIFT, VK_NUMPAD9.0)), Some((WM_SEND_TO, 8, FOLLOW)));
+        assert_eq!(decide(&settings, combo(WIN | CTRL, b'1' as u16)), Some((WM_SEND_TO, 0, STAY)));
+        assert_eq!(decide(&settings, combo(WIN | CTRL, b'U' as u16)), Some((WM_PIN, 0, 0)));
+        assert_eq!(decide(&settings, combo(WIN, VK_BACK.0)), Some((WM_BACK, 0, 0)));
     }
 
-    // Back is a key of its own: Ctrl+Backspace deletes a word in every text box and must reach it,
-    // and the hook's quick skip must not drop Backspace before the lists are asked (spec 0024 AC-6).
     #[test]
-    fn only_win_backspace_goes_back() {
-        let s = Settings::default();
-        assert_eq!(decide(&s, c(CTRL, VK_BACK.0)), None);
-        assert_eq!(decide(&s, c(WIN | SHIFT, VK_BACK.0)), None);
-        assert!(settings::LISTS.iter().any(|l| s.list(l).iter().any(|k| k.vk == VK_BACK.0)));
+    fn only_win_backspace_goes_back_so_ctrl_backspace_still_deletes_a_word_and_the_quick_skip_keeps_backspace() {
+        let settings = Settings::default();
+        assert_eq!(decide(&settings, combo(CTRL, VK_BACK.0)), None);
+        assert_eq!(decide(&settings, combo(WIN | SHIFT, VK_BACK.0)), None);
+        assert!(could_be_a_shortcut(VK_BACK.0, &settings));
     }
 
-    // Everything des-k does not own must reach Windows and the apps: an extra modifier is
-    // another shortcut (Win+Ctrl+Shift+Alt+Left), and 0 is no workspace.
     #[test]
-    fn other_combos_pass_through() {
-        let s = Settings::default();
-        assert_eq!(decide(&s, c(WIN | CTRL | SHIFT | ALT, VK_LEFT.0)), None);
-        assert_eq!(decide(&s, c(CTRL, VK_LEFT.0)), None);
-        assert_eq!(decide(&s, c(WIN, b'0' as u16)), None);
-        assert_eq!(decide(&s, c(WIN | ALT, b'1' as u16)), None, "no digit set has Win+Alt");
+    fn combos_des_k_does_not_own_reach_windows_since_an_extra_modifier_is_another_shortcut_and_0_no_workspace() {
+        let settings = Settings::default();
+        assert_eq!(decide(&settings, combo(WIN | CTRL | SHIFT | ALT, VK_LEFT.0)), None);
+        assert_eq!(decide(&settings, combo(CTRL, VK_LEFT.0)), None);
+        assert_eq!(decide(&settings, combo(WIN, b'0' as u16)), None);
+        assert_eq!(decide(&settings, combo(WIN | ALT, b'1' as u16)), None, "no digit set has Win+Alt");
     }
 
-    // The settings page tells you a list on one of a set's digits keeps that digit (spec 0012 AC-8).
     #[test]
-    fn a_list_beats_a_digit_set_on_its_digit() {
-        let s = Settings { finder: vec![c(WIN, b'2' as u16)], ..Settings::default() };
-        assert_eq!(decide(&s, c(WIN, b'2' as u16)), Some((WM_FINDER, 0, 0)));
-        assert_eq!(decide(&s, c(WIN, b'3' as u16)), Some((WM_JUMP, 2, 0)));
+    fn a_list_on_one_of_a_digit_sets_digits_keeps_that_digit_as_the_settings_page_says() {
+        let settings = Settings { finder: vec![combo(WIN, b'2' as u16)], ..Settings::default() };
+        assert_eq!(decide(&settings, combo(WIN, b'2' as u16)), Some((WM_FINDER, 0, 0)));
+        assert_eq!(decide(&settings, combo(WIN, b'3' as u16)), Some((WM_JUMP, 2, STAY)));
     }
 
-    // The hints key has none by default, so no press of Win+Ctrl+H is taken from Windows until
-    // you set it; once set, it opens the window (spec 0017 AC-HNT-1).
     #[test]
-    fn the_hints_key_fires_only_once_set() {
-        assert_eq!(decide(&Settings::default(), c(WIN | CTRL, b'H' as u16)), None);
-        let s = Settings { hints: vec![c(WIN | CTRL, b'H' as u16)], ..Settings::default() };
-        assert_eq!(decide(&s, c(WIN | CTRL, b'H' as u16)), Some((WM_HINTS, 0, 0)));
+    fn the_hints_key_takes_nothing_from_windows_until_you_set_it() {
+        assert_eq!(decide(&Settings::default(), combo(WIN | CTRL, b'H' as u16)), None);
+        let settings = Settings { hints: vec![combo(WIN | CTRL, b'H' as u16)], ..Settings::default() };
+        assert_eq!(decide(&settings, combo(WIN | CTRL, b'H' as u16)), Some((WM_HINTS, 0, 0)));
     }
 
-    // Spec 0039 AC-3, AC-13: the pause key is des-k's only once you set it, and it is the one
-    // shortcut the hook still takes while paused, so it can resume.
     #[test]
-    fn the_pause_key_fires_only_once_set() {
-        assert_eq!(decide(&Settings::default(), c(WIN | CTRL, b'P' as u16)), None);
-        let s = Settings { pause: vec![c(WIN | CTRL, b'P' as u16)], ..Settings::default() };
-        assert_eq!(decide(&s, c(WIN | CTRL, b'P' as u16)), Some((WM_PAUSE, 0, 0)));
-        assert!(taken(WM_PAUSE, true), "it resumes");
-        for msg in [WM_APP, WM_SEND, WM_JUMP, WM_SEND_TO, WM_FINDER, WM_OVERVIEW, WM_PIN, WM_HINTS, WM_BACK] {
-            assert!(!taken(msg, true), "{msg:#x} reaches Windows while paused");
-            assert!(taken(msg, false), "{msg:#x} is des-k's while running");
+    fn the_pause_key_is_des_ks_once_set_and_the_only_one_taken_while_paused_so_it_can_resume() {
+        assert_eq!(decide(&Settings::default(), combo(WIN | CTRL, b'P' as u16)), None);
+        let settings = Settings { pause: vec![combo(WIN | CTRL, b'P' as u16)], ..Settings::default() };
+        assert_eq!(decide(&settings, combo(WIN | CTRL, b'P' as u16)), Some((WM_PAUSE, 0, 0)));
+        assert!(des_k_takes(WM_PAUSE, true), "it resumes");
+        for message in [WM_APP, WM_SEND, WM_JUMP, WM_SEND_TO, WM_FINDER, WM_OVERVIEW, WM_PIN, WM_HINTS, WM_BACK] {
+            assert!(!des_k_takes(message, true), "{message:#x} reaches Windows while paused");
+            assert!(des_k_takes(message, false), "{message:#x} is des-k's while running");
         }
     }
 
-    // Two windows record keys: a key pressed for one must never land in the other, and the
-    // window that lost recording to the other must not switch it off by stopping late.
     #[test]
-    fn only_the_window_recording_can_stop_it() {
+    fn only_the_window_recording_can_stop_it_so_a_key_never_lands_in_the_other_window() {
         let (page, hints) = (HWND(3 as *mut _), HWND(4 as *mut _));
         record(page, true);
         record(hints, true);
@@ -643,32 +644,26 @@ mod tests {
         assert_eq!((recording_window(), RECORDING.load(Ordering::Relaxed)), (None, false));
     }
 
-    // Typing with the hook gone sends every shortcut to Windows' own desktops; a quiet keyboard
-    // must not count as gone, or the hook would be reinstalled for nothing every few seconds.
     #[test]
-    fn only_keys_the_hook_never_heard_mean_it_is_gone() {
-        assert!(hook_gone(0, 3));
-        assert!(!hook_gone(0, 0), "nobody typed");
-        assert!(!hook_gone(0, 2), "a key or two can fall between two checks");
-        assert!(!hook_gone(1, 40), "the hook heard some");
+    fn only_keys_the_hook_never_heard_mean_windows_removed_it_so_a_quiet_keyboard_never_reinstalls_it() {
+        assert!(windows_removed_the_hook(0, 3));
+        assert!(!windows_removed_the_hook(0, 0), "nobody typed");
+        assert!(!windows_removed_the_hook(0, 2), "a key or two can fall between two checks");
+        assert!(!windows_removed_the_hook(1, 40), "the hook heard some");
     }
 
-    // Spec 0038 AC-15: the probe decides between fixing dead keys under remote control apps and
-    // explaining them, so it must flag only a Win that des-k heard and Windows lost, never an old
-    // Win whose up the hook missed (Win L), and never a Win Windows has.
     #[test]
-    fn the_probe_flags_only_a_recent_win_windows_lost() {
-        assert!(win_unheard(Some(1_000), 1_200, || false));
-        assert!(!win_unheard(Some(1_000), 1_200, || true), "Windows has it too");
-        assert!(!win_unheard(None, 1_200, || false), "no Win heard");
-        assert!(!win_unheard(Some(1_000), 1_000 + PROBE_MS, || false), "too old to trust");
-        assert!(win_unheard(Some(u32::MAX - 100), 100, || false), "the tick count wrapped");
+    fn the_probe_flags_only_a_recent_win_windows_lost_never_an_old_one_whose_up_went_unheard() {
+        assert!(another_hook_took_win(Some(1_000), 1_200, || false));
+        assert!(!another_hook_took_win(Some(1_000), 1_200, || true), "Windows has it too");
+        assert!(!another_hook_took_win(None, 1_200, || false), "no Win heard");
+        assert!(!another_hook_took_win(Some(1_000), 1_000 + WIN_DOWN_TRUSTED_FOR_MS, || false), "too old to trust");
+        assert!(another_hook_took_win(Some(u32::MAX - 100), 100, || false), "the tick count wrapped");
     }
 
-    // A set turned off ("" in the file) gives its digits back to Windows (Win+1 opens a taskbar app).
     #[test]
-    fn a_set_turned_off_matches_nothing() {
-        let s = Settings { jump: None, ..Settings::default() };
-        assert_eq!(decide(&s, c(WIN, b'1' as u16)), None);
+    fn a_digit_set_turned_off_gives_its_digits_back_to_windows() {
+        let settings = Settings { jump: None, ..Settings::default() };
+        assert_eq!(decide(&settings, combo(WIN, b'1' as u16)), None);
     }
 }

@@ -1,23 +1,16 @@
-// Tests for reading the file: each bad value resets alone, clashes, gestures, names, pictures, apps.
 use super::*;
 use crate::settings::edit::{Edit, edit_text};
 
-// The file des-k writes for you and the values it falls back to are two copies of the
-// defaults. If they drift, a fresh install behaves differently from a broken file.
 #[test]
-fn default_file_is_the_defaults() {
+fn default_file_is_the_defaults_so_a_fresh_install_behaves_like_a_broken_file() {
     let (s, warn) = parse(DEFAULT_FILE);
     assert!(warn.is_empty(), "{warn:?}");
     assert_eq!(s, Settings::default());
-    // parse() starts from the defaults, so also prove every key is spelled out in the file.
     let top: Table = DEFAULT_FILE.parse().unwrap();
     let (sc, ind, res) = (top["shortcuts"].as_table().unwrap(), top["indicator"].as_table().unwrap(), top["restore"].as_table().unwrap());
-    // whats_new_seen has no default to write: the first start writes the running version. Nor
-    // has workspaces_per_screen: every screen follows workspaces, and the file shows an example.
     assert!(TOP_KEYS.iter().filter(|k| !matches!(**k, "whats_new_seen" | "workspaces_per_screen")).all(|k| top.contains_key(*k)));
     assert!(DEFAULT_FILE.contains("# [workspaces_per_screen]"));
     assert!(SHORTCUT_KEYS.iter().all(|k| sc.contains_key(*k)));
-    // Screen tables and workspace colors have no default to write; the file shows an example.
     assert!(INDICATOR_KEYS.iter().filter(|k| **k != "screens").all(|k| ind.contains_key(*k)));
     assert!(top["colors"].as_table().unwrap().contains_key("accent"));
     assert!(RESTORE_KEYS.iter().all(|k| res.contains_key(*k)));
@@ -26,10 +19,8 @@ fn default_file_is_the_defaults() {
     assert!(ATTENTION_KEYS.iter().all(|k| top["attention"].as_table().unwrap().contains_key(*k)));
 }
 
-// Spec 0022 AC-9: a bad text resets only itself, and the log line never quotes it (your
-// words could name a person). 100 UTF-16 units fit: an emoji counts as two, as the box counts.
 #[test]
-fn a_bad_attention_text_resets_only_itself() {
+fn a_bad_attention_text_resets_only_itself_and_is_never_quoted() {
     let hundred = "é".repeat(98) + "😀";
     let (s, warn) = parse(&format!("[attention]\nenabled = false\ntext = \"{hundred}\"\n"));
     assert_eq!((s.attention_enabled, s.attention_text.as_str(), warn.len()), (false, hundred.as_str(), 0));
@@ -40,8 +31,6 @@ fn a_bad_attention_text_resets_only_itself() {
     }
 }
 
-// "none" is how you get a spread with no text at all, so it must stick; a typo costs only
-// the labels, back to titles on hover.
 #[test]
 fn a_bad_overview_labels_only_resets_itself() {
     let (s, warn) = parse("[overview]\nlabels = \"None\"\n");
@@ -52,8 +41,6 @@ fn a_bad_overview_labels_only_resets_itself() {
     assert_eq!(warn, ["overview.labels: \"sometimes\" is not one of \"hover\", \"always\", \"none\", using default \"hover\""]);
 }
 
-// live = false is how you stop the spread moving as you aim (AC-10), so it must stick; a
-// bad value costs only that key, back to live.
 #[test]
 fn a_bad_overview_live_only_resets_itself() {
     let (s, warn) = parse("[overview]\nlive = false\n");
@@ -65,8 +52,6 @@ fn a_bad_overview_live_only_resets_itself() {
     assert!(warn[0].starts_with("overview.live:"), "{warn:?}");
 }
 
-// The indicator style and `fastest` are read like every key: a bad value resets only itself
-// (spec 0017), so a typo never turns the card into the dots or the fades off.
 #[test]
 fn style_and_fastest_reset_only_themselves() {
     let (s, warn) = parse("fastest = true\n[indicator]\nstyle = \"Dots\"\n");
@@ -78,22 +63,17 @@ fn style_and_fastest_reset_only_themselves() {
     assert!(warn[1].starts_with("indicator.style: \"pill\" is not one of \"card\", \"dots\""), "{warn:?}");
 }
 
-// A fresh file says false and an upgrader's lacks the key: both must see the first run once.
 #[test]
-fn first_run_seen_tells_fresh_from_upgrade() {
+fn first_run_seen_tells_fresh_from_upgrade_so_both_see_the_first_run_once() {
     assert_eq!(parse(DEFAULT_FILE).0.first_run_seen, Some(false));
     assert_eq!(parse("workspaces = 3\n").0.first_run_seen, None);
     assert_eq!(parse("first_run_seen = true\n").0.first_run_seen, Some(true));
-    // A typo shows the first run again rather than never.
     let (s, warn) = parse("first_run_seen = \"yes\"\n");
     assert_eq!((s.first_run_seen, warn.len()), (Some(false), 1));
 }
 
-// What's new opens for releases newer than this key (spec 0029 AC-9): a missing key is an
-// upgrader from 0.8.0, and anything that isn't X.Y.Z must count the same, with one warning,
-// or a typo would hide What's new for good.
 #[test]
-fn whats_new_seen_reads_a_version_or_counts_as_missing() {
+fn whats_new_seen_reads_a_version_or_counts_as_missing_so_a_typo_never_hides_whats_new_for_good() {
     use crate::update::Version;
     assert_eq!(parse("workspaces = 3\n").0.whats_new_seen, None);
     assert_eq!(parse("whats_new_seen = \"0.9.0\"\n").0.whats_new_seen, Some(Version(0, 9, 0)));
@@ -103,9 +83,6 @@ fn whats_new_seen_reads_a_version_or_counts_as_missing() {
     }
 }
 
-// The overview's fade time is yours to shorten (0 is instant) but never past a second; a
-// bad value goes back to 250, and only it, so a typo never costs the animation itself
-// (spec 0017 AC-7).
 #[test]
 fn a_bad_overview_fade_time_only_resets_itself() {
     assert_eq!(parse("").0.overview_fade_ms, 250);
@@ -118,9 +95,6 @@ fn a_bad_overview_fade_time_only_resets_itself() {
     assert!(warn[0].starts_with("overview.fade_ms:"), "{warn:?}");
 }
 
-// The hints window has no key until you set one (your words: "nothing by default"), a key
-// you set must stick, and one that another shortcut already has must not steal it: the
-// earlier list keeps it and only hints turns off (spec 0017 AC-HNT-4).
 #[test]
 fn the_hints_key_is_off_by_default_and_loses_a_clash() {
     assert!(parse("").0.hints.is_empty());
@@ -137,9 +111,6 @@ hints = [\"Win+F\"]
     assert_eq!(s.combo_owner("hints", Combo { mods: WIN, vk: b'F' as u16 }), Some(Owner::List("finder")));
 }
 
-// Pause has no key until you set one, so no combo is taken from Windows for it; a key you set
-// sticks; a bad value resets just this key; and one another shortcut has stays with that one
-// (spec 0039 AC-13).
 #[test]
 fn the_pause_key_is_off_by_default_and_loses_a_clash() {
     assert!(parse("").0.pause.is_empty());
@@ -162,9 +133,6 @@ pause = [\"Win+Tab\"]
     assert_eq!(warn, ["shortcuts: Win+Tab is in both overview and pause, pause turned off"]);
 }
 
-// Off must stay the default (the overview opens at once unless you ask), a chosen style
-// must stick, and a typo, or the "zoom" an older file may still hold, costs only the
-// animation, never the keys next to it (AC-11, AC-14).
 #[test]
 fn a_bad_overview_animation_only_resets_itself() {
     assert_eq!(parse("").0.overview_animation, Animation::Off);
@@ -176,30 +144,26 @@ fn a_bad_overview_animation_only_resets_itself() {
     assert_eq!(warn, ["overview.animation: \"zoom\" is not one of \"off\", \"fade\", using default \"off\""]);
 }
 
-// minutes = 0 would end the restore before any app reopens; it must not also switch restore off.
 #[test]
-fn a_bad_restore_minutes_only_resets_itself() {
+fn a_bad_restore_minutes_only_resets_itself_and_never_switches_restore_off() {
     let (s, warn) = parse("[restore]\nenabled = false\nminutes = 0\n");
     assert!(!s.restore_enabled);
     assert_eq!(s.restore_minutes, 3);
     assert_eq!(warn.len(), 1, "{warn:?}");
 }
 
-// The whole point of reading key by key: a typo costs one setting, never the rest.
 #[test]
 fn a_bad_value_only_resets_itself() {
     let text = "workspaces = 12\nfollow_activation = \"yes\"\ntypo = 1\n[shortcuts]\nprevious = [\"alt+CTRL+left\", \"Ctrl+Banana\", 7]\n[indicator]\nhold_ms = \"long\"\nfade_ms = 0\n";
     let (s, warn) = parse(text);
     assert_eq!(s.shared_count, 4);
-    // A typo must not silently switch follow off: on is the safe side, typing never goes invisible.
     assert!(s.follow_activation);
     assert_eq!(s.previous, [Combo { mods: ALT | CTRL, vk: VK_LEFT.0 }]);
     assert_eq!(s.hold_ms, 550);
     assert_eq!(s.fade_ms, 0);
-    assert_eq!(warn.len(), 6, "{warn:?}"); // workspaces, follow_activation, typo, Banana, 7, hold_ms
+    assert_eq!(warn.len(), 6, "{warn:?}");
 }
 
-// follow_activation = false is the escape from an app that keeps stealing focus, so it must stick.
 #[test]
 fn jump_back_can_be_turned_off() {
     let (s, warn) = parse("jump_back = false\n");
@@ -211,14 +175,12 @@ fn jump_back_can_be_turned_off() {
 }
 
 #[test]
-fn follow_activation_can_be_turned_off() {
+fn follow_activation_can_be_turned_off_to_escape_an_app_that_keeps_taking_focus() {
     let (s, warn) = parse("follow_activation = false\n");
     assert!(!s.follow_activation);
     assert!(warn.is_empty(), "{warn:?}");
 }
 
-// Spec 0038 AC-4: the mouse stays the default, so nobody who never opens the file sees keys
-// change screens; a typo falls back to it too, with one line saying so.
 #[test]
 fn act_on_reads_mouse_or_focus_and_falls_back_to_mouse() {
     assert_eq!(parse("").0.act_on, ActOn::Mouse);
@@ -232,8 +194,6 @@ fn act_on_reads_mouse_or_focus_and_falls_back_to_mouse() {
     }
 }
 
-// Spec 0038 AC-1, AC-3: a key you never chose must not be taken, so a new or broken value
-// leaves the Copilot key to Windows; an upgrader's file says true and keeps it.
 #[test]
 fn the_copilot_key_is_left_to_windows_unless_the_file_says_true() {
     assert!(!Settings::default().copilot_as_right_ctrl);
@@ -243,15 +203,13 @@ fn the_copilot_key_is_left_to_windows_unless_the_file_says_true() {
     assert!(parse("copilot_as_right_ctrl = true\n").0.copilot_as_right_ctrl, "an upgrader keeps theirs");
 }
 
-// One combo in both lists would make a key do two things; neither list can be trusted.
 #[test]
-fn a_clash_resets_both_lists() {
+fn a_clash_resets_both_lists_since_neither_can_be_trusted() {
     let (s, warn) = parse("[shortcuts]\nprevious = [\"Win+Ctrl+Right\"]\n");
     assert_eq!((s.previous, s.next), (Settings::default().previous, Settings::default().next));
     assert_eq!(warn.len(), 1, "{warn:?}");
 }
 
-// Win+Ctrl+Left/Right and the swipe must keep switching, whatever the send lists say.
 #[test]
 fn a_send_list_clashing_with_a_switch_list_is_turned_off() {
     let (s, warn) = parse("[shortcuts]
@@ -264,7 +222,6 @@ send_next_stay = [\"Win+Ctrl+Right\"]
     assert_eq!(warn, ["shortcuts: Win+Ctrl+Right is in both next and send_next_stay, send_next_stay turned off"]);
 }
 
-// Moving a switch shortcut onto a default send combo must not make one key do two things.
 #[test]
 fn a_switch_list_beats_a_default_send_list() {
     let (s, warn) = parse("[shortcuts]
@@ -275,7 +232,6 @@ previous = [\"Win+Ctrl+Shift+Left\"]
     assert_eq!(warn.len(), 1, "{warn:?}");
 }
 
-// A stay combo that is also a follow combo would send and switch at once; the earlier list keeps it.
 #[test]
 fn a_stay_list_clashing_with_a_follow_list_is_turned_off() {
     let (s, warn) = parse("[shortcuts]
@@ -286,7 +242,6 @@ send_previous_stay = [\"Win+Ctrl+Shift+Right\"]
     assert_eq!(warn.len(), 1, "{warn:?}");
 }
 
-// A typo in one send list costs that list only, back to its default.
 #[test]
 fn a_bad_send_entry_only_resets_its_list() {
     let (s, warn) = parse("[shortcuts]
@@ -297,12 +252,11 @@ send_previous = [\"Win+Alt+N\"]
     assert_eq!(s.send_next, d.send_next);
     assert_eq!(s.send_previous, [Combo { mods: WIN | ALT, vk: b'N' as u16 }]);
     assert_eq!((&s.send_previous_stay, &s.send_next_stay), (&d.send_previous_stay, &d.send_next_stay));
-    assert_eq!(warn.len(), 2, "{warn:?}"); // Banana dropped, then no valid entry left
+    assert_eq!(warn.len(), 2, "{warn:?}");
 }
 
-// "" is how you give Win+N back to the taskbar, so it must turn only that set off.
 #[test]
-fn an_empty_digit_set_is_off() {
+fn an_empty_digit_set_is_off_giving_win_n_back_to_the_taskbar() {
     let (s, warn) = parse("[shortcuts]\njump = \"\"\n");
     let d = Settings::default();
     assert_eq!(s.jump, None);
@@ -310,9 +264,8 @@ fn an_empty_digit_set_is_off() {
     assert!(warn.is_empty(), "{warn:?}");
 }
 
-// Shift alone would swallow every typed ! @ #, so it is refused; a typo costs only its own key.
 #[test]
-fn a_bad_digit_set_only_resets_itself() {
+fn a_bad_digit_set_only_resets_itself_and_shift_alone_is_refused() {
     let (s, warn) = parse("[shortcuts]\njump = \"Shift\"\nsend_to = \"Win+Hyper\"\nsend_to_stay = \"alt+WIN\"\n");
     let d = Settings::default();
     assert_eq!((s.jump, s.send_to), (d.jump, d.send_to));
@@ -320,7 +273,6 @@ fn a_bad_digit_set_only_resets_itself() {
     assert_eq!(warn.len(), 2, "{warn:?}");
 }
 
-// One modifier set for two actions would make a digit both jump and send; the earlier set keeps it.
 #[test]
 fn a_digit_set_clashing_with_an_earlier_one_is_turned_off() {
     let (s, warn) = parse("[shortcuts]\nsend_to_stay = \"win\"\n");
@@ -329,10 +281,8 @@ fn a_digit_set_clashing_with_an_earlier_one_is_turned_off() {
     assert_eq!(warn, ["shortcuts: Win is in both jump and send_to_stay, send_to_stay turned off"]);
 }
 
-// An explicit list on one digit must not cost the set its other eight digits. It is a
-// setting the page makes on purpose (Move it here), so it is not logged as a problem.
 #[test]
-fn a_list_on_a_digit_only_takes_that_digit() {
+fn a_list_on_a_digit_only_takes_that_digit_and_is_not_a_problem() {
     let (s, warn) = parse("[shortcuts]\nnext = [\"Win+Ctrl+2\"]\n");
     assert_eq!(s.next, [Combo { mods: WIN | CTRL, vk: b'2' as u16 }]);
     assert_eq!(s.send_to_stay, Some(WIN | CTRL));
@@ -340,17 +290,14 @@ fn a_list_on_a_digit_only_takes_that_digit() {
     assert_eq!(s.skips("send_to_stay"), [('2', "next")]);
 }
 
-// Removing the last combo on the page writes [], and that must turn the shortcut off, not
-// bring the default back. A list whose every entry is bad still falls back (spec 0001 AC-6).
 #[test]
-fn an_empty_list_is_off() {
+fn an_empty_list_is_off_but_a_list_of_only_bad_entries_falls_back() {
     let (s, warn) = parse("[shortcuts]\nfinder = []\nprevious = []\n");
     assert!(s.finder.is_empty() && s.previous.is_empty());
     assert_eq!(s.next, Settings::default().next);
     assert!(warn.is_empty(), "{warn:?}");
 }
 
-// Win+Ctrl+Right must keep switching (and the swipe with it) even if the finder is set onto it.
 #[test]
 fn a_finder_combo_clashing_with_a_switch_list_turns_the_finder_off() {
     let (s, warn) = parse("[shortcuts]
@@ -361,7 +308,6 @@ finder = [\"Win+Ctrl+Right\"]
     assert_eq!(warn, ["shortcuts: Win+Ctrl+Right is in both next and finder, finder turned off"]);
 }
 
-// The hook tries the lists first, so a finder on Win+3 really does take 3 from jump; the log must say so.
 #[test]
 fn a_finder_on_a_digit_takes_that_digit_from_its_set() {
     let (s, warn) = parse("[shortcuts]
@@ -373,8 +319,6 @@ finder = [\"Win+3\"]
     assert_eq!(s.skips("jump"), [('3', "finder")]);
 }
 
-// Win+F must keep opening the finder if the overview is set onto it: the earlier list keeps
-// the combo, so one key never opens both.
 #[test]
 fn an_overview_combo_clashing_with_the_finder_turns_the_overview_off() {
     let (s, warn) = parse("[shortcuts]
@@ -385,7 +329,6 @@ overview = [\"Win+F\"]
     assert_eq!(warn, ["shortcuts: Win+F is in both finder and overview, overview turned off"]);
 }
 
-// Writing one rule means you chose your own map: none of the defaults may still act.
 #[test]
 fn a_written_rule_replaces_the_whole_default_map() {
     let (s, warn) = parse("[[gesture]]\nfingers = 3\ntap = true\ndo = \"Play_Pause\"\n");
@@ -394,7 +337,6 @@ fn a_written_rule_replaces_the_whole_default_map() {
     assert_eq!(s.rules(4, Motion::Left), (None, None));
 }
 
-// AC-4: one typo must never cost the other gestures; each bad rule says why it was skipped.
 #[test]
 fn a_bad_rule_only_skips_itself() {
     let text = r#"
@@ -447,7 +389,6 @@ do = "previous"
     assert!(warn[5].contains("speed"), "{}", warn[5]);
 }
 
-// Two rules for one gesture would make it do two things; the first one keeps it.
 #[test]
 fn a_repeated_gesture_keeps_the_first_rule() {
     let (s, warn) = parse("[[gesture]]\nfingers = 4\nswipe = \"up\"\ndo = \"finder\"\n[[gesture]]\nfingers = 4\nswipe = \"UP\"\ndo = \"overview\"\n");
@@ -456,10 +397,8 @@ fn a_repeated_gesture_keeps_the_first_rule() {
     assert_eq!(warn, ["gesture rule 2: 4 up is already set by an earlier rule, skipped"]);
 }
 
-// A combo is how you reach any key Windows or an app has; an action name always wins over
-// one, so "next" can never be read as something else.
 #[test]
-fn do_takes_a_name_or_a_combo() {
+fn do_takes_a_name_or_a_combo_and_a_name_always_wins() {
     assert_eq!(action("NEXT"), Ok(Action::Switch(1)));
     assert_eq!(action("back"), Ok(Action::Back));
     assert_eq!(action("send_to_stay_3"), Ok(Action::SendTo(2, false)));
@@ -469,11 +408,9 @@ fn do_takes_a_name_or_a_combo() {
     for bad in ["jump_0", "jump_10", "Left", "explode"] {
         assert!(action(bad).is_err(), "{bad}");
     }
-    // Every name prints back as itself, so the log shows what you wrote.
     for (name, a) in ACTIONS {
         assert_eq!(a.to_string(), *name);
     }
-    // The welcome screen shows these words; a name with no label would show raw there.
     for (name, _) in ACTIONS {
         assert!(ACTION_LABELS.iter().any(|(n, _)| n == name), "{name} has no label");
     }
@@ -483,8 +420,6 @@ fn do_takes_a_name_or_a_combo() {
     assert_eq!(warn, ["gesture rule 1: Windows never lets a program type Win+L, so it does nothing"]);
 }
 
-// A bad [touchpad] value costs that key only; a gesture list that is not [[gesture]] blocks
-// falls back to the default map, never to no gestures at all.
 #[test]
 fn a_bad_touchpad_value_only_resets_itself() {
     let (s, warn) = parse("gesture = 4\n[touchpad]\nenabled = true\nswipe_mm = 60\ntwice_ms = 500\n");
@@ -505,19 +440,16 @@ fn combo_text_round_trips() {
     }
 }
 
-// A file you are halfway through typing must not become all defaults on a live reload:
-// that would remap every shortcut mid edit (AC-14). At start, defaults stay the fallback.
 #[test]
-fn a_broken_file_is_an_error_on_reload_not_defaults() {
-    let why = reparse("workspaces = \n").unwrap_err();
+fn a_broken_file_is_an_error_on_reload_so_a_half_typed_file_never_remaps_every_shortcut() {
+    let why = parse_unless_not_toml("workspaces = \n").unwrap_err();
     assert!(why.starts_with("not valid TOML (") && why.contains("line 1"), "{why}");
     assert!(edit_text("workspaces = \n", &Edit::Value("workspaces", toml_edit::Value::from(3))).is_err());
     let (s, warn) = parse("workspaces = \n");
     assert_eq!((s, warn.len()), (Settings::default(), 1));
-    assert_eq!(reparse("workspaces = 6\n").unwrap().0.shared_count, 6);
+    assert_eq!(parse_unless_not_toml("workspaces = 6\n").unwrap().0.shared_count, 6);
 }
 
-// The page finds a setting's note by its key, so the key must come from the log words.
 #[test]
 fn a_problem_knows_its_setting() {
     let (_, warn) = parse("typo = 1\n[indicator]\nhold_ms = \"x\"\n");
@@ -525,7 +457,6 @@ fn a_problem_knows_its_setting() {
     assert_eq!(keys, ["", "indicator.hold_ms"]);
 }
 
-// The recorder refuses keys the file can't name, so every key it takes must round trip.
 #[test]
 fn every_savable_key_round_trips() {
     for vk in (0..=255u16).filter(|vk| savable(*vk)) {
@@ -535,20 +466,16 @@ fn every_savable_key_round_trips() {
     assert!(!savable(VK_NUMPAD3.0) && !savable(VK_OEM_1.0) && !savable(VK_VOLUME_UP.0) && !savable(VK_LWIN.0));
 }
 
-// Back's default key must be one the file can name, read in any case and written back the
-// same way, or the page's recorder could never save it again (spec 0024 AC-6).
 #[test]
-fn backspace_is_a_key_name() {
+fn backspace_is_a_key_name_so_the_recorder_can_save_backs_default() {
     let combo = Combo { mods: WIN, vk: VK_BACK.0 };
     assert_eq!(parse_combo("win+BACKSPACE"), Ok(combo));
     assert_eq!(combo.to_string(), "Win+Backspace");
     assert!(savable(VK_BACK.0));
 }
 
-// Spec 0027 AC-10: one bad rule never costs the others, each problem is one line, and a key
-// with a path in it is never echoed, so a shared log can't leak where your files live.
 #[test]
-fn a_bad_app_rule_only_drops_itself() {
+fn a_bad_app_rule_only_drops_itself_and_a_key_with_a_path_is_never_echoed() {
     let file = r#"[apps]
 "Slack.exe" = { workspace = 1, screen = "GSM-5B7F-12345" }
 "C:\\x\\notepad.exe" = { workspace = 2 }
@@ -574,9 +501,8 @@ fn a_bad_app_rule_only_drops_itself() {
     assert!(warn.iter().any(|w| w.contains("\"slack.exe\" differs from an earlier key only in case")), "{warn:?}");
 }
 
-// Spec 0027 AC-10: past 64 rules the rest are dropped with one line, not one each.
 #[test]
-fn app_rules_stop_at_64() {
+fn app_rules_stop_at_64_with_one_line_for_the_rest() {
     let file = (0..70).fold("[apps]\n".to_string(), |f, i| f + &format!("\"app{i}.exe\" = {{ workspace = 1 }}\n"));
     let (s, warn) = parse(&file);
     assert_eq!(s.apps.len(), APPS_MAX);
@@ -584,9 +510,6 @@ fn app_rules_stop_at_64() {
     assert_eq!(warn, vec!["apps: more than 64 entries, the last 6 ignored".to_string()]);
 }
 
-// Spec 0041 AC-10: "alone" in any case lists an app; any other word, or a number, drops only
-// that entry with one line that never echoes the word (it can say anything). A key is a rule or
-// alone, never both: of two keys that differ only in case the first wins, whatever each holds.
 #[test]
 fn alone_entries_parse_beside_rules() {
     let file = r#"[apps]
@@ -611,8 +534,6 @@ fn alone_entries_parse_beside_rules() {
     assert!(warn.iter().any(|w| w.contains("\"SLACK.exe\" differs from an earlier key only in case")), "{warn:?}");
 }
 
-// Spec 0041 AC-10: valid alone entries count toward the 64 entry cap like rules, and a bad
-// entry doesn't, so the 64 kept are the first 64 good ones in file order.
 #[test]
 fn alone_entries_count_toward_the_cap() {
     let mut file = "[apps]\n\"bad.exe\" = \"nope\"\n".to_string();
@@ -629,8 +550,6 @@ fn alone_entries_count_toward_the_cap() {
     assert!(warn.contains(&"apps: more than 64 entries, the last 6 ignored".to_string()), "{warn:?}");
 }
 
-// Spec 0023 AC-2, AC-15: a bad name resets only its own key, and the warn line names the key
-// but never the text (a name can say anything). 32 units fit after cleanup; an emoji is two.
 #[test]
 fn a_bad_name_resets_only_itself_and_is_never_logged() {
     let full = "é".repeat(30) + "😀";
@@ -648,10 +567,6 @@ fn a_bad_name_resets_only_itself_and_is_never_logged() {
     assert_eq!((s.screen_rename("internal"), s.ws_name("internal", 1)), (None, Some("Notes")));
 }
 
-// Spec 0026 AC-2: the admin des-k reads a picture by joining the wallpapers folder with this
-// value, so anything that could reach outside the folder, or isn't a picture type, resets
-// only its own key. The warn line names the key, never the value (a file name can say
-// anything about you, AC-16).
 #[test]
 fn a_bad_picture_resets_only_itself_and_is_never_logged() {
     let (s, warn) = parse("[wallpaper]\nws1 = \"Forest.JPG\"\nws2 = \"\"\nws3 = \"a b.jpeg\"\n");
@@ -677,8 +592,6 @@ fn a_bad_picture_resets_only_itself_and_is_never_logged() {
     }
 }
 
-// Spec 0026 AC-2: a screen table holds the same plain file names; a bad one, or an unknown
-// key, resets only itself and is logged by key, never by value.
 #[test]
 fn a_bad_screen_picture_resets_only_itself() {
     let (s, warn) = parse("[wallpaper]\nws2 = \"forest.jpg\"\n[wallpaper.screens.internal]\nws1 = \"desk.png\"\nws2 = \"C:\\\\secret.jpg\"\nfit = \"secret\"\n");
@@ -691,10 +604,6 @@ fn a_bad_screen_picture_resets_only_itself() {
     assert_eq!(s.wall_name("internal", 1), Some("forest.jpg"));
 }
 
-// SECURITY.md (review H-02): the admin des-k reads settings.toml, which anything running as
-// you can rewrite, so no value in it may steer des-k to a program or a file outside its own
-// folders. Every value des-k turns into a name it acts on gets a program and a path here;
-// one that kept any of them would be a way in.
 #[test]
 fn no_setting_names_a_program_or_a_path() {
     let cmd = r"C:\\Windows\\System32\\cmd.exe";
@@ -727,8 +636,6 @@ swipe = "{cmd}"
     assert!(s.apps.is_empty(), "{:?}", s.apps);
     assert!(s.gestures.is_empty(), "{:?}", s.gestures);
     assert!(warn.iter().any(|w| w.starts_with("gesture rule 1:") && w.ends_with("skipped")), "{warn:?}");
-    // A refusal names the key, never the path: a log you share never carries one (it could
-    // name your user folder). Typed paths into every kind of value a warn line could repeat.
     let more = format!(
         r#"
 [shortcuts]
@@ -747,11 +654,8 @@ accent = "{cmd}"
     assert!(all.len() == 20 && all.iter().all(|w| !w.contains("cmd.exe") && !w.contains("server") && !w.contains("System32")), "{all:#?}");
 }
 
-// Spec 0026 AC-4, AC-5, AC-18: fit, transition and dim are one value for every screen, and
-// a bad one resets only itself. dim resets to 0, never to the last good value, so a typo
-// can't leave pictures darker than the file says; past 80 a picture is close to black.
 #[test]
-fn fit_transition_and_dim_reset_only_themselves() {
+fn fit_transition_and_dim_reset_only_themselves_and_dim_never_stays_darker_than_the_file() {
     let s = parse("").0;
     assert_eq!((s.wallpaper_fit, s.wallpaper_fade, s.wallpaper_dim), (Fit::Fill, false, 0), "fill, instant, no dim");
     let (s, warn) = parse("[wallpaper]\nfit = \"Center\"\ntransition = \"fade\"\ndim = 80\nws1 = \"forest.jpg\"\n");
@@ -767,10 +671,6 @@ fn fit_transition_and_dim_reset_only_themselves() {
     assert!(warn.len() == 2 && warn[0].starts_with("wallpaper.fit") && warn[1].starts_with("wallpaper.transition"), "{warn:?}");
 }
 
-// Spec 0028 AC-1, AC-14: a string without a picture's extension names a subfolder (so
-// notes.txt is a folder, not a reset), and a list is a set: entries that aren't picture
-// names are skipped with one line giving their count, never their names, repeats count
-// once, one left is a plain picture and none left is no wallpaper.
 #[test]
 fn folders_and_sets_parse_by_their_shape() {
     let file = r#"[wallpaper]
@@ -794,13 +694,10 @@ ws2 = []
     assert_eq!(s.wallpaper_screens["internal"][1], Some(Pick::None));
     assert_eq!(warn, ["wallpaper.ws3: 3 entries skipped, not a picture name", "wallpaper.ws4: 1 entry skipped, not a picture name"]);
     assert_eq!(s.wallpaper[2].key(), "A.png/c.jpg", "a set's note key");
-    // The page lists a subfolder only when the reader would take its name as a folder.
     assert!(is_folder_name("beach") && is_folder_name("notes.txt"));
     assert!(!is_folder_name("trip.png") && !is_folder_name(".") && !is_folder_name("a\\b"));
 }
 
-// Spec 0028 AC-2: a workspace's own interval wins on every screen; a bad one, or an unknown
-// key, resets only itself with one line, and the workspace follows `interval` again.
 #[test]
 fn intervals_follow_interval_unless_their_own_is_good() {
     let (s, warn) = parse("[wallpaper]\n");
@@ -816,10 +713,8 @@ fn intervals_follow_interval_unless_their_own_is_good() {
     assert!(warn.len() == 2 && warn[0].starts_with("wallpaper.interval") && warn[1].starts_with("wallpaper.shuffle"), "{warn:?}");
 }
 
-// AC-11: one bad value costs only that key, and in a screen table it falls back to the
-// default's value rather than to center, so a typo never jumps the card across the screen.
 #[test]
-fn a_bad_place_or_color_resets_only_itself() {
+fn a_bad_place_or_color_resets_only_itself_to_the_default_place_not_center() {
     let text = "[indicator]
 spot = \"middle\"
 x = 120
@@ -841,7 +736,6 @@ ws3 = \"blue\"
     assert_eq!(s.ws_colors[..3], [Some(0x1E2A78), None, None]);
     let keys: Vec<&str> = warn.iter().map(|w| w.split(": ").next().unwrap()).collect();
     assert_eq!(keys, ["indicator.spot", "indicator.x", "unknown key indicator.screens.\"s1\".width, ignored", "indicator.screens.\"s1\".gap", "colors.accent", "colors.ws3"]);
-    // Not tables at all: the whole screens key goes, the rest of [indicator] stays.
     let (s, warn) = parse("[indicator]
 spot = \"left\"
 screens = 5
@@ -850,7 +744,6 @@ screens = 5
     assert!(warn[0].starts_with("indicator.screens: expected"), "{warn:?}");
 }
 
-// AC-2: "windows" in any case follows Windows; a typed color is kept exactly.
 #[test]
 fn the_accent_is_windows_or_your_color() {
     assert_eq!(parse("[colors]
