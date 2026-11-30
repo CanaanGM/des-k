@@ -106,6 +106,15 @@ footnote: des-k is free software by CanaanGM, under the <a href="https://github.
     </tbody>
   </table></div>
   <p>An update from the tray does this check for you. It uses the keys built into the des-k you already have, which a takeover of des-k's GitHub account cannot change. A check of a first download is only as strong as the page you read the key from, and this page lives on that same account.</p>
+  <h3 id="code-signing-policy">Code signing policy</h3>
+  <p>Free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>.</p>
+  <p>des-k has applied for it. Until the first signed release, the setup has no Windows code signature, so SmartScreen warns as in step 3 above.</p>
+  <ul>
+    <li><strong>Committers and reviewers:</strong> <a href="https://github.com/CanaanGM">CanaanGM</a></li>
+    <li><strong>Approvers:</strong> <a href="https://github.com/CanaanGM">CanaanGM</a></li>
+  </ul>
+  <p>CI builds each release from its tagged commit, and an approver approves each signing by hand.</p>
+  <p><strong>Privacy:</strong> This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. For des-k, that is only the update check you click (<a href="#what-des-k-keeps">what des-k keeps</a>).</p>
   <h3>Other ways to install</h3>
   <p><strong>No admin rights</strong> (a work laptop, say)? Choose <strong>Install for me only</strong> when Setup asks. des-k goes to <code>%LOCALAPPDATA%\Programs\des-k</code> and still starts when you sign in. But without admin, its shortcuts stop while an admin window is in front, and it cannot move or close admin windows. <strong>Install X.Y.Z</strong> opens the release page instead, so you run the newer setup yourself.</p>
   <p><strong>From the zip.</strong> The release also has a zip with the same <code>des-k.exe</code> and <code>install.ps1</code>. Unzip it, open a terminal in that folder and run:</p>
