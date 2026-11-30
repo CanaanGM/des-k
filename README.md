@@ -108,6 +108,18 @@ Also in the guide: [stop or remove des-k](https://canaangm.github.io/des-k/#stop
 
 The guide shows [the steps and the keys](https://canaangm.github.io/des-k/#check-a-download).
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). des-k has applied for it; releases are not signed yet.
+
+- **Committers and reviewers:** [CanaanGM](https://github.com/CanaanGM)
+- **Approvers:** [CanaanGM](https://github.com/CanaanGM), who approves each signing by hand
+
+**Privacy:** This program will not transfer any information to other networked systems unless
+specifically requested by the user or the person installing or operating it. For des-k, that is
+only the update check you click.
+
 ## License
 
 Copyright (C) 2026 CanaanGM

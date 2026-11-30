@@ -75,5 +75,7 @@ jobs:
           ``SHA256SUMS.txt.minisig`` is the publisher's signature over the checksums in
           ``SHA256SUMS.txt``. The guide shows how to check both:
           https://canaangm.github.io/des-k/#check-a-download
+
+          Code signing policy: https://canaangm.github.io/des-k/#code-signing-policy
           "@
           gh release create $tag (Get-ChildItem dist).FullName --title "des-k $tag" --notes $notes --generate-notes --draft
