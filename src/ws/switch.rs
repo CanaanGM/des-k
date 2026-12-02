@@ -137,8 +137,18 @@ pub fn back(from: Source) {
     }
 }
 
+static LATEST_FOREGROUND_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn heard_foreground(hwnd: HWND) {
+    LATEST_FOREGROUND_EVENT.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+pub(super) fn still_current(event: RawWindow, latest_event: RawWindow, foreground: RawWindow) -> bool {
+    event == foreground || event == latest_event
+}
+
 pub fn follow(hwnd: HWND) {
-    if win::get_foreground_window() != hwnd {
+    if !still_current(hwnd.0 as isize, LATEST_FOREGROUND_EVENT.load(Ordering::Relaxed), win::get_foreground_window().0 as isize) {
         return;
     }
     let mut state = lock_state();
