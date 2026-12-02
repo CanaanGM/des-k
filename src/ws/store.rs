@@ -72,9 +72,7 @@ pub(super) fn list_then_save(state: &mut State, list: &[(String, usize, isize)])
     if list.is_empty() {
         return Ok(());
     }
-    for (id, ws, raw) in list.iter().rev() {
-        monitor_mut(state, id).hidden[*ws].insert(0, *raw);
-    }
+    list_only_there(state, list);
     try_save(state).inspect_err(|e| {
         for (_, _, raw) in list {
             unlist(state, *raw);
@@ -82,6 +80,13 @@ pub(super) fn list_then_save(state: &mut State, list: &[(String, usize, isize)])
         error!("state.txt not saved, nothing hidden: {e}");
         CANT_SAVE.fetch_max(1, Ordering::Relaxed);
     })
+}
+
+pub(super) fn list_only_there(state: &mut State, list: &[(String, usize, isize)]) {
+    for (id, ws, raw) in list.iter().rev() {
+        unlist(state, *raw);
+        monitor_mut(state, id).hidden[*ws].insert(0, *raw);
+    }
 }
 
 pub(super) fn unlist(state: &mut State, raw: isize) {
