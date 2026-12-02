@@ -236,3 +236,11 @@ fn steps_and_jumps_use_each_screens_own_count() {
     let monitor = crate::ws::tests::with_hidden(0, &[&[], &[], &[], &[], &[], &[]]);
     assert_eq!(jump_target(&monitor, 4, big_screen_count, true), Jump::Go(4));
 }
+
+#[test]
+fn a_hidden_app_windows_refused_focus_is_still_followed_but_one_a_newer_focus_replaced_is_not() {
+    let (thorium, brave, slack) = (460778, 395868, 591854);
+    assert!(still_current(thorium, thorium, brave), "a link or tray click asked Windows for focus, Windows kept it on Brave and sent nothing newer");
+    assert!(still_current(thorium, slack, thorium), "the window has focus, as before");
+    assert!(!still_current(thorium, slack, slack), "you clicked Slack after: a stale event never pulls you away");
+}

@@ -94,6 +94,7 @@ const CLOSE_TRAY_MENU: [u32; 13] = [
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if !hwnd.is_invalid() && obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 {
+        ws::switch::heard_foreground(hwnd);
         // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
         unsafe {
             let _ = PostThreadMessageW(main_thread(), WM_FOLLOW, WPARAM(hwnd.0 as usize), LPARAM(0));
