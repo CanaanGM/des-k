@@ -139,3 +139,13 @@ fn a_start_clamps_lines_past_their_screens_count_to_its_last_workspace() {
     }).collect();
     assert_eq!(workspaces, [1, 1, 1, 4, 5]);
 }
+
+#[test]
+fn a_window_windows_showed_by_itself_is_listed_only_where_it_was_seen_so_it_never_shows_on_two_workspaces() {
+    let mut state = State::default();
+    state.monitors.insert("internal".into(), crate::ws::tests::with_hidden(0, &[&[], &[7, 8], &[]]));
+    state.monitors.insert("other".into(), crate::ws::tests::with_hidden(0, &[&[], &[9]]));
+    list_only_there(&mut state, &[("internal".into(), 0, 7), ("internal".into(), 0, 9), ("internal".into(), 0, 5)]);
+    assert_eq!(state.monitors["internal"].hidden, vec![vec![7, 9, 5], vec![8], vec![]], "Alt+Tab showed 7 while des-k still listed it on workspace 2");
+    assert_eq!(state.monitors["other"].hidden, vec![vec![], vec![]], "a window seen here leaves another screen's list too");
+}
