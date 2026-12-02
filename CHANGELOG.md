@@ -3,6 +3,15 @@
 What changed in each release, newest first. Downloads are on
 [Releases](https://github.com/CanaanGM/des-k/releases).
 
+## 0.10.1 (2026-12-02)
+
+- **A window stays on one workspace.** A quick Alt+Tab could leave a window showing on two
+  workspaces at once, and it followed you from then on. It now stays on the workspace where you
+  saw it.
+- **Apps on another workspace bring you there.** Clicking a tray icon, or opening a link, for an
+  app hidden on another workspace could do nothing at all. des-k now takes you to that app's
+  workspace. A link clicked in an admin window still can't: Windows gives des-k no sign of it.
+
 ## 0.10.0 (2026-11-27)
 
 - **Pause des-k.** Tray → **Pause des-k**, or a key you set: every hidden window comes back and
