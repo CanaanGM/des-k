@@ -3,6 +3,13 @@
 What changed in each release, newest first. Downloads are on
 [Releases](https://github.com/CanaanGM/des-k/releases).
 
+## Unreleased
+
+- **Setup runs from Git Bash.** Started from a terminal that puts Git's Unix tools first on the
+  path, such as Git Bash, the setup refused with "The admin prompt was answered by a different
+  account", even for the right account. It now installs. Another account answering the admin
+  prompt is still refused.
+
 ## 0.10.1 (2026-12-02)
 
 - **A window stays on one workspace.** A quick Alt+Tab could leave a window showing on two

@@ -98,7 +98,7 @@ var
   Output: TExecOutput;
 begin
   Result := False;
-  if not ExecAndCaptureOutput('whoami.exe', '', '', SW_HIDE, ewWaitUntilTerminated, Code, Output)
+  if not ExecAndCaptureOutput(ExpandConstant('{sys}\whoami.exe'), '', '', SW_HIDE, ewWaitUntilTerminated, Code, Output)
     or (Code <> 0) or (GetArrayLength(Output.StdOut) = 0) then begin
     SuppressibleMsgBox('Cannot tell which account is installing des-k. Nothing changed.', mbError, MB_OK, IDOK);
     exit;
@@ -106,7 +106,7 @@ begin
   User := Trim(Output.StdOut[0]);
   // Spec 0008: the task belongs to the account that started Setup, never one typed into an
   // over the shoulder admin prompt. That side checks with its own token, so no file is trusted.
-  if not ExecAsOriginalUser(ExpandConstant('{cmd}'), '/c whoami | findstr /i /x /c:"' + User + '" >nul',
+  if not ExecAsOriginalUser(ExpandConstant('{cmd}'), '/c ' + ExpandConstant('{sys}\whoami.exe') + ' | findstr /i /x /c:"' + User + '" >nul',
     '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
     SuppressibleMsgBox('The admin prompt was answered by a different account (' + User + '). '
       + 'Install des-k while signed in to the account that will use it, and that account must be an admin. Nothing changed. '
