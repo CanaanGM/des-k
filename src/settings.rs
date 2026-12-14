@@ -1,8 +1,3 @@
-// settings.toml in %LOCALAPPDATA%\des-k (docs/specs/0001-settings-file/index.md), read at start
-// and again whenever the settings page saves it or its write time changes (spec 0012).
-// Not next to the exe: the installed exe lives in Program Files, where you cannot write (spec 0008).
-// A bad value resets just that setting. A file that is not TOML resets all of them at start,
-// but keeps the settings in effect on a live reload. des-k always starts.
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use arc_swap::Guard;
@@ -23,14 +18,12 @@ pub const CTRL: u8 = 2;
 pub const ALT: u8 = 4;
 pub const SHIFT: u8 = 8;
 
-/// A shortcut: exactly these modifiers (either side of the keyboard) plus one key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Combo {
     pub mods: u8,
     pub vk: u16,
 }
 
-/// What text the overview shows under the windows in its spread (spec 0010).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Labels {
     Hover,
@@ -40,7 +33,6 @@ pub enum Labels {
 
 pub const LABELS: &[(&str, Labels)] = &[("hover", Labels::Hover), ("always", Labels::Always), ("none", Labels::None)];
 
-/// How the overview opens and closes (spec 0010).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Animation {
     Off,
@@ -49,7 +41,6 @@ pub enum Animation {
 
 pub const ANIMATIONS: &[(&str, Animation)] = &[("off", Animation::Off), ("fade", Animation::Fade)];
 
-/// How the indicator looks (spec 0017): the card, or the dots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
     Card,
@@ -58,8 +49,6 @@ pub enum Style {
 
 pub const STYLES: &[(&str, Style)] = &[("card", Style::Card), ("dots", Style::Dots)];
 
-/// Which screen a keyboard shortcut acts on (spec 0038): the one under the mouse, or the
-/// focused window's. Swipes always use the pointer's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ActOn {
     Mouse,
@@ -68,20 +57,17 @@ pub enum ActOn {
 
 pub const ACT_ON: &[(&str, ActOn)] = &[("mouse", ActOn::Mouse), ("focus", ActOn::Focus)];
 
-/// How des-k places a workspace's picture on a screen (spec 0026 AC-5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fit {
-    Fill,    // covers the screen, cropping the edges
-    Whole,   // `fit`: the whole picture, bars on two sides
-    Stretch, // fills exactly, shape distorted
-    Center,  // actual size, bars or cropping around it
+    Fill,
+    Whole,
+    Stretch,
+    Center,
 }
 
 pub const FITS: &[(&str, Fit)] = &[("fill", Fit::Fill), ("fit", Fit::Whole), ("stretch", Fit::Stretch), ("center", Fit::Center)];
-// `transition`: whether a picture change fades (spec 0026 AC-4).
 const TRANSITIONS: &[(&str, bool)] = &[("instant", false), ("fade", true)];
 
-/// Where the indicator sits on a screen's work area (spec 0020).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spot {
     TopLeft,
@@ -109,8 +95,6 @@ pub const SPOTS: &[(&str, Spot)] = &[
     ("custom", Spot::Custom),
 ];
 
-/// The indicator's place: a spot, its gap from the edges in pixels at 100% scale, and with
-/// `Custom` the card's center in percent of the work area (spec 0020 AC-7, AC-8).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Pos {
     pub spot: Spot,
@@ -125,7 +109,6 @@ impl Default for Pos {
     }
 }
 
-/// One screen's `[indicator.screens."<id>"]`: a key left out comes from the default (AC-9).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct PosOverride {
     pub spot: Option<Spot>,
@@ -140,14 +123,12 @@ impl PosOverride {
     }
 }
 
-/// des-k's accent: Windows' own, or a color you typed (spec 0020 AC-1, AC-2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Accent {
     Windows,
     Rgb(u32),
 }
 
-/// What three or four fingers did on the touchpad (spec 0011).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Motion {
     Left,
@@ -165,24 +146,23 @@ impl Motion {
     }
 }
 
-/// What a gesture rule does (0011-gesture-map).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
-    Switch(isize),       // -1 previous, +1 next
-    Back,                // the workspace the screen showed before (spec 0024)
-    Send(isize, bool),   // step, and follow
-    Jump(usize),         // 0 based
-    SendTo(usize, bool), // 0 based, and follow
+    Switch(isize),
+    Back,
+    Send(isize, bool),
+    Jump(usize),
+    SendTo(usize, bool),
     Finder,
     Overview,
     ShowDesktop,
     AppNext,
     AppPrevious,
     Pin,
-    Keys(&'static [u16]), // typed as des-k's own input, straight to Windows
+    Keys(&'static [u16]),
     MiddleClick,
     Nothing,
-    Combo(Combo), // typed as if you pressed it, so des-k's own shortcuts see it
+    Combo(Combo),
 }
 
 const ACTIONS: &[(&str, Action)] = &[
@@ -211,7 +191,6 @@ const ACTIONS: &[(&str, Action)] = &[
     ("none", Action::Nothing),
 ];
 
-/// What the welcome screen says each ACTIONS name does (0011-first-run-setup).
 const ACTION_LABELS: &[(&str, &str)] = &[
     ("previous", "previous workspace"),
     ("next", "next workspace"),
@@ -238,7 +217,6 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("none", "nothing"),
 ];
 
-/// One `[[gesture]]` rule: this many fingers, this motion, done `times` in a row, runs `action`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Gesture {
     pub fingers: u8,
@@ -249,96 +227,75 @@ pub struct Gesture {
 
 #[derive(PartialEq, Debug)]
 pub struct Settings {
-    // The file's `workspaces`: every screen's count unless `[workspaces_per_screen]` names it.
-    // Never read it as a screen's count; ask `count_for` (spec 0040).
     pub shared_count: usize,
-    // `[workspaces_per_screen]`'s good lines, by screen id, kept for screens not plugged in.
     pub count_by_screen: BTreeMap<String, usize>,
     pub copilot_as_right_ctrl: bool,
     pub follow_activation: bool,
     pub act_on: ActOn,
-    pub jump_back: bool, // a jump to the shown workspace goes back to the last one (spec 0024)
-    pub fastest: bool, // every des-k fade and move instant (spec 0017)
-    // Read at start only (spec 0017 AC-9). None: the file lacks the key, as an upgrader's does.
+    pub jump_back: bool,
+    pub fastest: bool,
     pub first_run_seen: Option<bool>,
-    // The last release whose What's new you saw (spec 0029). None: missing, as an upgrader from
-    // 0.8.0 or earlier has it, or not X.Y.Z (warned), both counting as older than every release.
     pub whats_new_seen: Option<crate::update::Version>,
     pub previous: Vec<Combo>,
     pub next: Vec<Combo>,
-    pub send_previous: Vec<Combo>, // these two switch along with the window
+    pub send_previous: Vec<Combo>,
     pub send_next: Vec<Combo>,
-    pub send_previous_stay: Vec<Combo>, // these two leave the screen where it is
+    pub send_previous_stay: Vec<Combo>,
     pub send_next_stay: Vec<Combo>,
-    // Modifier sets for the digits 1 to 9 (spec 0005); None = off.
     pub jump: Option<u8>,
-    pub send_to: Option<u8>, // and follow
+    pub send_to: Option<u8>,
     pub send_to_stay: Option<u8>,
-    pub back: Vec<Combo>,   // flips the screen to the workspace it showed before (spec 0024)
-    pub finder: Vec<Combo>, // opens the window finder (spec 0007)
-    pub overview: Vec<Combo>, // opens the workspace overview (spec 0010)
-    pub pin: Vec<Combo>,      // keeps the focused window on every workspace (spec 0014)
-    pub hints: Vec<Combo>,    // opens the Shortcut hints window (spec 0017); none by default
-    pub pause: Vec<Combo>,    // pauses des-k, and resumes it (spec 0039); none by default
+    pub back: Vec<Combo>,
+    pub finder: Vec<Combo>,
+    pub overview: Vec<Combo>,
+    pub pin: Vec<Combo>,
+    pub hints: Vec<Combo>,
+    pub pause: Vec<Combo>,
     pub indicator_enabled: bool,
     pub indicator_style: Style,
     pub indicator_pos: Pos,
-    // By screen id (spec 0016); a table for a screen that isn't plugged in does nothing (AC-9).
     pub indicator_screens: BTreeMap<String, PosOverride>,
     pub hold_ms: u32,
     pub fade_ms: u32,
-    // Spec 0022: a hidden window's flash shows on its screen, in your words, kept raw.
     pub attention_enabled: bool,
     pub attention_text: String,
     pub restore_enabled: bool,
     pub restore_minutes: u32,
     pub overview_animation: Animation,
     pub overview_labels: Labels,
-    pub overview_live: bool, // false: the list is taken once, at open
-    pub overview_fade_ms: u32, // with animation = "fade" (spec 0017 AC-7)
-    // Spec 0011. Safe on by default: a gesture acts only while Windows' own gestures read off.
+    pub overview_live: bool,
+    pub overview_fade_ms: u32,
     pub touchpad_enabled: bool,
     pub swipe_mm: u32,
     pub twice_ms: u32,
     pub gestures: Vec<Gesture>,
     pub accent: Accent,
-    pub ws_colors: [Option<u32>; 9], // None keeps look B's color (spec 0020 AC-4)
-    // Spec 0023: shown on the card when two or more screens are plugged in.
+    pub ws_colors: [Option<u32>; 9],
     pub indicator_screen_name: bool,
-    // Spec 0023. Read only through ws_name and screen_rename, which own the fallback rules.
-    pub names: [String; 9], // every screen's; empty = no name
-    pub names_screens: BTreeMap<String, ScreenNames>, // by screen id (spec 0016)
-    // Spec 0027: rules for where new windows open, in file order, keys lowercased.
+    pub names: [String; 9],
+    pub names_screens: BTreeMap<String, ScreenNames>,
     pub apps: Vec<(String, Rule)>,
-    // Spec 0041: apps des-k leaves alone, from `"<key>" = "alone"` in [apps], keys lowercased.
-    // A key is a rule or alone, never both. Read through `ws::alone`.
     pub alone: HashSet<String>,
-    // Spec 0026. Read only through wallpaper_for, which owns the fallback rules.
-    pub wallpaper: [Pick; 9], // every screen's
-    pub wallpaper_screens: BTreeMap<String, [Option<Pick>; 9]>, // by screen id; Some(Pick::None) = your Windows wallpaper there
+    pub wallpaper: [Pick; 9],
+    pub wallpaper_screens: BTreeMap<String, [Option<Pick>; 9]>,
     pub wallpaper_fit: Fit,
-    pub wallpaper_fade: bool, // transition = "fade"; read through wallpaper_fades, which fastest overrides
-    pub wallpaper_dim: u8,    // 0 to 80: percent darker, laid over at paint time (AC-18)
-    // Spec 0028: minutes each slideshow picture shows; read through interval_for.
+    pub wallpaper_fade: bool,
+    pub wallpaper_dim: u8,
     pub wallpaper_interval: u16,
     pub wallpaper_intervals: [Option<u16>; 9],
     pub wallpaper_shuffle: bool,
 }
 
-/// A workspace's wallpaper value (spec 0028 AC-1, AC-14). Names are plain names in the
-/// wallpapers folder, never paths.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum Pick {
     #[default]
-    None,             // "" or an empty set
-    Picture(String),  // a file in the wallpapers folder
-    Folder(String),   // a subfolder: a slideshow of its top level pictures
-    Set(Vec<String>), // two or more pictures, no repeats, in name order: a slideshow of them
+    None,
+    Picture(String),
+    Folder(String),
+    Set(Vec<String>),
 }
 
 impl Pick {
-    /// One text per value: `""` for none, a picture's or folder's name, or a set's names
-    /// joined by `/`, which no name holds. A row's note is filed under it (`wallpaper::problem`).
     pub fn key(&self) -> String {
         match self {
             Pick::None => String::new(),
@@ -348,21 +305,18 @@ impl Pick {
     }
 }
 
-/// One `[apps]` rule (spec 0027): where an app's new main windows open.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Rule {
-    pub workspace: usize,       // 0 based; past the count, the rule waits (AC-9)
-    pub screen: Option<String>, // a screen id (spec 0016); None: the screen it opens on
+    pub workspace: usize,
+    pub screen: Option<String>,
 }
 
-/// One `[names.screens."<id>"]` table (spec 0023 AC-1, AC-11).
 #[derive(PartialEq, Debug, Default)]
 pub struct ScreenNames {
-    pub screen: Option<String>,  // the rename; never empty
-    pub ws: [Option<String>; 9], // Some("") = no name on this screen
+    pub screen: Option<String>,
+    pub ws: [Option<String>; 9],
 }
 
-/// The map used when settings.toml has no [[gesture]] rule (spec 0011 AC-2).
 fn default_gestures() -> Vec<Gesture> {
     use Motion::*;
     [
@@ -386,7 +340,7 @@ impl Default for Settings {
         Settings {
             shared_count: 4,
             count_by_screen: BTreeMap::new(),
-            copilot_as_right_ctrl: false, // a new install asks first (spec 0038 AC-1)
+            copilot_as_right_ctrl: false,
             follow_activation: true,
             act_on: ActOn::Mouse,
             jump_back: true,
@@ -445,7 +399,6 @@ impl Default for Settings {
     }
 }
 
-/// Written verbatim when the file is missing. Must parse to `Settings::default()` (tested).
 const DEFAULT_FILE: &str = r##"# des-k settings. A saved change applies within two seconds; [restore] acts at the next start.
 
 workspaces = 4              # 2 to 9, every screen without its own count below
@@ -619,19 +572,14 @@ tap = true
 do = "notifications"
 "##;
 
-
 pub const ATTENTION_TEXT: &str = "{{appname}} misses you";
-pub const ATTENTION_MAX: usize = 100; // in UTF-16 units, as the page's text box counts (spec 0022 AC-9)
-pub const NAME_MAX: usize = 32; // in UTF-16 units, after cleanup (spec 0023 AC-2)
-pub const APPS_MAX: usize = 64; // spec 0027 AC-10
+pub const ATTENTION_MAX: usize = 100;
+pub const NAME_MAX: usize = 32;
+pub const APPS_MAX: usize = 64;
 
-/// The settings in force when it was taken: one whole version, whatever saves come after. Hold
-/// it for one event or one paint, never in a struct or across a message pump; anything longer
-/// lived would keep that copy, and slow every later read on its thread.
 pub struct Current(Guard<Arc<Loaded>>);
 
 impl Current {
-    /// Changes on every reload that changed something, so a reader can tell it missed one.
     pub fn version(&self) -> u64 {
         self.0.version
     }
@@ -649,29 +597,22 @@ pub fn get() -> Current {
 }
 
 impl Settings {
-    /// The once and twice rules for a gesture.
     fn rules(&self, fingers: usize, motion: Motion) -> (Option<Gesture>, Option<Gesture>) {
         let rule = |times| self.gestures.iter().find(|g| g.fingers as usize == fingers && g.motion == motion && g.times == times).copied();
         (rule(1), rule(2))
     }
 }
 
-/// The touchpad thread asks this once per gesture it recognizes (spec 0011) and keeps the rules
-/// themselves, so a save before it posts never swaps one for another (spec 0032 AC-4).
 pub fn rules_for(fingers: usize, motion: Motion) -> (Option<Gesture>, Option<Gesture>) {
     get().rules(fingers, motion)
 }
 
-/// The 10 gestures a touchpad makes, in the order the default file lists them.
 pub const GESTURE_ROWS: [(u8, Motion); 10] = [
     (4, Motion::Left), (4, Motion::Right), (4, Motion::Up), (4, Motion::Down),
     (3, Motion::Left), (3, Motion::Right), (3, Motion::Up), (3, Motion::Down),
     (3, Motion::Tap), (4, Motion::Tap),
 ];
 
-/// What the settings page writes for the touchpad: every row's once rule, "none" where there
-/// is none, then its twice rule when it has one (spec 0012 AC-12). `rule(fingers, motion,
-/// times)` gives a row's action.
 pub fn full_map(rule: impl Fn(u8, Motion, u8) -> Option<Action>) -> Vec<Gesture> {
     let mut out = vec![];
     for (fingers, motion) in GESTURE_ROWS {
@@ -683,35 +624,28 @@ pub fn full_map(rule: impl Fn(u8, Motion, u8) -> Option<Action>) -> Vec<Gesture>
     out
 }
 
-/// Every named action, in the order the file's comment lists them, for the gesture pickers.
 pub fn actions() -> impl Iterator<Item = Action> {
     ACTIONS.iter().map(|(_, a)| *a)
 }
 
-/// A key a shortcut can be saved with: the parser's own names (`vk_of`).
 pub fn savable(vk: u16) -> bool {
     NAMED_KEYS.iter().any(|(_, k)| k.0 == vk) || (b'A' as u16..=b'Z' as u16).contains(&vk) || (b'0' as u16..=b'9' as u16).contains(&vk) || (VK_F1.0..=VK_F24.0).contains(&vk)
 }
 
-/// The shortcut lists in the order the hook tries them, then the digit sets (keys::shortcut).
-pub const LISTS: [&str; 12] = ["previous", "next", "back", "send_previous", "send_next", "send_previous_stay", "send_next_stay", "finder", "overview", "pin", "hints", "pause"];
-pub const SETS: [&str; 3] = ["jump", "send_to", "send_to_stay"];
+pub const LISTS_IN_HOOK_ORDER: [&str; 12] = ["previous", "next", "back", "send_previous", "send_next", "send_previous_stay", "send_next_stay", "finder", "overview", "pin", "hints", "pause"];
+pub const DIGIT_SETS: [&str; 3] = ["jump", "send_to", "send_to_stay"];
 
-/// Who already uses a combo the page is about to save (spec 0012 AC-9).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Owner {
     List(&'static str),
-    /// A digit set the combo is one digit of: the set would skip that digit.
     Set(&'static str),
 }
 
 impl Settings {
-    /// A row's action for one go (`times` 1) or two.
     pub fn rule(&self, fingers: u8, motion: Motion, times: u8) -> Option<Action> {
         self.gestures.iter().find(|g| (g.fingers, g.motion, g.times) == (fingers, motion, times)).map(|g| g.action)
     }
 
-    /// A shortcut list by its name in [shortcuts].
     pub fn list(&self, name: &str) -> &[Combo] {
         match name {
             "previous" => &self.previous,
@@ -730,7 +664,6 @@ impl Settings {
         }
     }
 
-    /// A digit set by its name in [shortcuts].
     pub fn set(&self, name: &str) -> Option<u8> {
         match name {
             "jump" => self.jump,
@@ -740,26 +673,21 @@ impl Settings {
         }
     }
 
-    /// Who else uses `combo`, for the list `me`: another list first, as the hook tries them,
-    /// else a digit set it is one digit of.
     pub fn combo_owner(&self, me: &str, combo: Combo) -> Option<Owner> {
-        if let Some(other) = LISTS.iter().find(|l| **l != me && self.list(l).contains(&combo)) {
+        if let Some(other) = LISTS_IN_HOOK_ORDER.iter().find(|l| **l != me && self.list(l).contains(&combo)) {
             return Some(Owner::List(other));
         }
         let digit = (b'1' as u16..=b'9' as u16).contains(&combo.vk);
-        SETS.iter().find(|s| digit && self.set(s) == Some(combo.mods)).map(|s| Owner::Set(s))
+        DIGIT_SETS.iter().find(|s| digit && self.set(s) == Some(combo.mods)).map(|s| Owner::Set(s))
     }
 
-    /// The other digit set with these modifiers, if one has them.
     pub fn set_owner(&self, me: &str, mods: u8) -> Option<&'static str> {
-        SETS.iter().find(|s| **s != me && self.set(s) == Some(mods)).copied()
+        DIGIT_SETS.iter().find(|s| **s != me && self.set(s) == Some(mods)).copied()
     }
 
-    /// The digits a set skips because a list holds its modifiers plus that digit, each with
-    /// that list, by digit (AC-8).
     pub fn skips(&self, set: &str) -> Vec<(char, &'static str)> {
         let Some(mods) = self.set(set) else { return vec![] };
-        let mut out: Vec<(char, &'static str)> = LISTS
+        let mut out: Vec<(char, &'static str)> = LISTS_IN_HOOK_ORDER
             .iter()
             .flat_map(|l| self.list(l).iter().filter(|c| c.mods == mods && (b'1' as u16..=b'9' as u16).contains(&c.vk)).map(move |c| (c.vk as u8 as char, *l)))
             .collect();
@@ -768,20 +696,16 @@ impl Settings {
     }
 }
 
-/// The popup's words for an app: your `[attention] text` filled (spec 0022 AC-9).
 pub fn attention_line(name: &str) -> String {
     fill(&get().attention_text, name)
 }
 
-/// `text` with every `{{appname}}`, in any letter case, made `name` ("An app" when empty), and
-/// control characters (a newline) made spaces, since the popup's line has one paragraph.
 pub fn fill(text: &str, name: &str) -> String {
     const TAG: &str = "{{appname}}";
     let name = if name.trim().is_empty() { "An app" } else { name };
-    // ASCII lower casing keeps every byte where it was, so a match's place holds in `text`.
-    let lower = text.to_ascii_lowercase();
+    let lowered_at_the_same_offsets = text.to_ascii_lowercase();
     let (mut out, mut at) = (String::new(), 0);
-    while let Some(i) = lower[at..].find(TAG) {
+    while let Some(i) = lowered_at_the_same_offsets[at..].find(TAG) {
         out += &text[at..at + i];
         out += name;
         at += i + TAG.len();
@@ -827,7 +751,6 @@ impl fmt::Display for Action {
 }
 
 impl Action {
-    /// The plain words the welcome screen shows for this action.
     pub fn label(&self) -> String {
         match self {
             Action::Jump(i) => format!("workspace {}", i + 1),
@@ -842,7 +765,6 @@ impl Action {
     }
 }
 
-/// "4 left", "3 tap twice": the gesture, without its action.
 impl fmt::Display for Gesture {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{} {}{}", self.fingers, self.motion.word(), if self.times == 2 { " twice" } else { "" })
@@ -850,36 +772,28 @@ impl fmt::Display for Gesture {
 }
 
 impl Settings {
-    /// Screen `id`'s workspace count: its `[workspaces_per_screen]` line, else `workspaces`
-    /// (spec 0040 AC-1).
     pub fn count_for(&self, id: &str) -> usize {
         self.count_by_screen.get(id).copied().unwrap_or(self.shared_count)
     }
 
-    /// Whether screen `id` follows `workspaces`: it has no line, or one equal to it (AC-1).
     pub fn follows_shared(&self, id: &str) -> bool {
         self.count_by_screen.get(id).is_none_or(|&n| n == self.shared_count)
     }
 
-    /// The counts as the start line says them: "4 workspaces each; internal 2" (AC-3).
     pub fn counts_said(&self) -> String {
         let lines: Vec<String> = self.count_by_screen.iter().map(|(id, n)| format!("{id} {n}")).collect();
         let each = format!("{} workspaces each", self.shared_count);
         if lines.is_empty() { each } else { format!("{each}; {}", lines.join(", ")) }
     }
 
-    /// The highest count any screen can have, for lists that cover every screen (AC-11).
     pub fn most(&self) -> usize {
         self.count_by_screen.values().copied().fold(self.shared_count, usize::max)
     }
 
-    /// The indicator's place on screen `id`: its own table's keys over the default (AC-9).
     pub fn indicator_pos_for(&self, id: &str) -> Pos {
         self.indicator_screens.get(id).map_or(self.indicator_pos, |o| o.over(self.indicator_pos))
     }
 
-    /// Workspace `i`'s name (0 based) on screen `id`: the screen's own key, else `[names]`'s,
-    /// else none; `""` is none, and so is a workspace past the count (spec 0023 AC-1, AC-3).
     pub fn ws_name(&self, id: &str, i: usize) -> Option<&str> {
         if i >= self.count_for(id) {
             return None;
@@ -888,9 +802,6 @@ impl Settings {
         Some(own.unwrap_or(self.names.get(i)?)).filter(|n| !n.is_empty())
     }
 
-    /// Workspace `i`'s wallpaper (0 based) on screen `id`: the screen's own key, else
-    /// `[wallpaper]`'s, else none; `Pick::None` is none, and so is a workspace past the count
-    /// (spec 0026 AC-1, AC-10).
     pub fn wallpaper_for(&self, id: &str, i: usize) -> Option<&Pick> {
         if i >= self.count_for(id) {
             return None;
@@ -899,30 +810,25 @@ impl Settings {
         Some(own.unwrap_or(self.wallpaper.get(i)?)).filter(|p| **p != Pick::None)
     }
 
-    /// Minutes each picture of workspace `i`'s slideshow shows (spec 0028 AC-2).
     pub fn interval_for(&self, i: usize) -> u16 {
         self.wallpaper_intervals.get(i).copied().flatten().unwrap_or(self.wallpaper_interval)
     }
 
-    /// Whether a picture change fades: `transition = "fade"`, unless `fastest` (spec 0026 AC-4).
     pub fn wallpaper_fades(&self) -> bool {
         self.wallpaper_fade && !self.fastest
     }
 
-    /// Your name for screen `id`, if you renamed it (spec 0023 AC-11).
     pub fn screen_rename(&self, id: &str) -> Option<&str> {
         self.names_screens.get(id)?.screen.as_deref()
     }
 }
 
-/// `#RRGGBB`, upper case, as the settings page writes a color.
 pub fn hex(c: u32) -> String {
     format!("#{c:06X}")
 }
 
 #[cfg(test)]
 impl Settings {
-    /// The one picture or folder workspace `i` shows on `id`, for tests that read one value.
     pub(crate) fn wall_name(&self, id: &str, i: usize) -> Option<&str> {
         match self.wallpaper_for(id, i)? {
             Pick::Picture(f) | Pick::Folder(f) => Some(f),

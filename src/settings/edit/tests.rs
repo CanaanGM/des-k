@@ -1,11 +1,8 @@
-// Tests for writing a change into the file.
 use super::*;
 use crate::settings::parse::{action, parse};
 
-// Spec 0020: a screen's place is written as its own [indicator.screens."<id>"] table and
-// read back; taking out its last key takes out the table, leaving no empty headers behind.
 #[test]
-fn screen_tables_come_and_go_whole() {
+fn screen_tables_come_and_go_whole_leaving_no_empty_header() {
     let at = |k: &str| vec!["indicator".to_string(), "screens".into(), "DEL-A1B2-12345".into(), k.into()];
     let one = edit_text(DEFAULT_FILE, &Edit::At(at("spot"), "top-right".into())).unwrap();
     assert!(one.contains("[indicator.screens.\"DEL-A1B2-12345\"]
@@ -25,10 +22,8 @@ spot = \"top-right\""), "{one}");
     assert_eq!(parse(&colors).0.ws_colors[1], Some(0x123456));
 }
 
-// Spec 0027 AC-14: a rule is an inline table, and the page changes one key inside it, so
-// whatever else you wrote on that line, and the comments around it, stay as they were.
 #[test]
-fn rule_keys_change_inside_their_inline_table() {
+fn rule_keys_change_inside_their_inline_table_keeping_the_rest_of_the_line() {
     let file = "[apps]
 # mine
 \"Slack.exe\" = { workspace = 1, screen = \"GSM-1\" } # chat
@@ -42,18 +37,14 @@ fn rule_keys_change_inside_their_inline_table() {
     let any = edit_text(&moved, &Edit::Remove(at("screen"))).unwrap();
     assert_eq!(parse(&any).0.apps, vec![("slack.exe".to_string(), Rule { workspace: 2, screen: None })]);
     assert!(any.contains("# mine") && any.contains("# chat"), "{any}");
-    // The last rule out leaves [apps] itself for the next one.
     let none = edit_text(&any, &Edit::Remove(at("screen")[..2].to_vec())).unwrap();
     assert_eq!(none, "[apps]
 ");
     assert!(parse(&none).0.apps.is_empty());
 }
 
-// Every upgrade writes first_run_seen into a 0.3.0 file that never had it. The key must
-// land in the root table (above [shortcuts], or TOML would read it as a shortcut), the
-// comment over [shortcuts] must stay with its header, and the new key has no comment.
 #[test]
-fn first_run_seen_lands_above_the_first_table() {
+fn first_run_seen_lands_above_the_first_table_or_toml_reads_it_as_a_shortcut() {
     let old = "# des-k settings.\n\nworkspaces = 4\nfastest = false\n\n# Your keys.\n[shortcuts]\nfinder = [\"Win+F\"]\n";
     let new = edit_text(old, &Edit::Value("first_run_seen", true.into())).unwrap();
     let (key, header, comment) = (new.find("first_run_seen = true").unwrap(), new.find("[shortcuts]").unwrap(), new.find("# Your keys.").unwrap());
@@ -63,10 +54,8 @@ fn first_run_seen_lands_above_the_first_table() {
     assert_eq!(parse(&new).0.finder, Settings::default().finder);
 }
 
-// Written at the first start after an update into a file that never had it: like
-// first_run_seen, it must land above [shortcuts] or TOML would read it as a shortcut.
 #[test]
-fn whats_new_seen_lands_above_the_first_table() {
+fn whats_new_seen_lands_above_the_first_table_or_toml_reads_it_as_a_shortcut() {
     let old = "workspaces = 4\nfirst_run_seen = true\n\n# Your keys.\n[shortcuts]\nfinder = [\"Win+F\"]\n";
     let new = edit_text(old, &Edit::Value("whats_new_seen", "0.9.0".into())).unwrap();
     assert!(new.find("whats_new_seen = \"0.9.0\"").unwrap() < new.find("# Your keys.").unwrap(), "{new}");
@@ -74,10 +63,8 @@ fn whats_new_seen_lands_above_the_first_table() {
     assert_eq!((s.whats_new_seen, warn.len()), (Some(crate::update::Version(0, 9, 0)), 0));
 }
 
-// The page and your hand edits share one file, so a click must change only its value and
-// keep every comment, both yours and the ones that explain each setting (spec 0012 AC-3).
 #[test]
-fn a_page_edit_changes_only_that_value() {
+fn a_page_edit_changes_only_that_value_keeping_every_comment() {
     let edit = |name, value| edit_text(DEFAULT_FILE, &Edit::Value(name, value)).unwrap();
     let off = edit("indicator.enabled", toml_edit::Value::from(false));
     assert_eq!(off, DEFAULT_FILE.replacen("[indicator]\nenabled = true", "[indicator]\nenabled = false", 1));
@@ -86,14 +73,12 @@ fn a_page_edit_changes_only_that_value() {
     assert_eq!(hold, DEFAULT_FILE.replacen("hold_ms = 550               # 0 to 5000", "hold_ms = 600               # 0 to 5000", 1));
     let top = edit("workspaces", toml_edit::Value::from(6));
     assert_eq!(top, DEFAULT_FILE.replacen("workspaces = 4              # 2 to 9", "workspaces = 6              # 2 to 9", 1));
-    // A key the file left out is added, and nothing else moves.
     let added = edit_text("[indicator]\nenabled = true # mine\n", &Edit::Value("indicator.hold_ms", toml_edit::Value::from(100))).unwrap();
     assert_eq!(added, "[indicator]\nenabled = true # mine\nhold_ms = 100\n");
 }
 
-// A recorded combo replaces only its own line, keeping the column the file lined up.
 #[test]
-fn a_combo_edit_changes_only_that_list() {
+fn a_combo_edit_changes_only_that_list_keeping_its_column() {
     let c = |mods, vk: u8| Combo { mods, vk: vk as u16 };
     let text = edit_text(DEFAULT_FILE, &Edit::Combos("shortcuts.finder", vec![c(WIN, b'F'), c(WIN | ALT, b'G')])).unwrap();
     assert_eq!(text, DEFAULT_FILE.replacen("finder = [\"Win+F\"]", "finder = [\"Win+F\", \"Win+Alt+G\"]", 1));
@@ -104,9 +89,8 @@ fn a_combo_edit_changes_only_that_list() {
     assert_eq!(parse(&on).0.jump, Some(WIN | ALT));
 }
 
-// Move it here saves both entries in one write, so the file never holds the clash.
 #[test]
-fn a_pair_writes_both_entries() {
+fn a_pair_writes_both_entries_in_one_write_so_the_file_never_holds_the_clash() {
     let next = Combo { mods: WIN, vk: b'F' as u16 };
     let pair = Edit::Pair(Box::new(Edit::Combos("shortcuts.next", vec![next])), Box::new(Edit::Combos("shortcuts.finder", vec![])));
     let (s, warn) = parse(&edit_text(DEFAULT_FILE, &pair).unwrap());
@@ -114,20 +98,16 @@ fn a_pair_writes_both_entries() {
     assert_eq!((s.next, s.finder), (vec![next], vec![]));
 }
 
-// The page rewrites every block from its 10 rows. Written over the default file with the
-// default map, nothing may change, so the comment above the blocks and their layout stay.
 #[test]
-fn the_gesture_rewrite_keeps_the_file() {
+fn the_gesture_rewrite_over_the_default_map_changes_nothing() {
     let d = Settings::default();
     let map = full_map(|f, m, t| d.rule(f, m, t));
     assert_eq!(map, d.gestures);
     assert_eq!(edit_text(DEFAULT_FILE, &Edit::Gestures(map)).unwrap(), DEFAULT_FILE);
 }
 
-// A twice rule and a key combo survive the rewrite, and a row the file had no rule for is
-// written as "none" (AC-12).
 #[test]
-fn the_gesture_rewrite_parses_back() {
+fn the_gesture_rewrite_parses_back_with_none_for_a_row_without_a_rule() {
     let (hand, _) = parse("[[gesture]]\nfingers = 3\ntap = true\ndo = \"search\"\n");
     let combo = Action::Combo(Combo { mods: CTRL | SHIFT, vk: b'T' as u16 });
     let map = full_map(|f, m, t| match (f, m, t) {

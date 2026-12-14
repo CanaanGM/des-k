@@ -1,4 +1,3 @@
-// The Restore card (spec 0012).
 use super::*;
 
 impl Ctx<'_, '_> {
@@ -6,7 +5,7 @@ impl Ctx<'_, '_> {
         let b = self.cx.c.t.b;
         let mut h = self.setting("restore.enabled", y);
         let m = self.s.restore_minutes as f32;
-        let (x, w) = (X0 + 16.0, self.cw - 32.0);
+        let (x, w) = (COLUMN_X + 16.0, self.column_w - 32.0);
         let ty = y + h + 4.0;
         let lead = format!("For {} min:", self.s.restore_minutes);
         self.cx.c.para(x, ty, w, 16.0, &[(&lead, F::SmallBold, b.tx), (" reopened windows go back", F::Small, b.tx2)]);

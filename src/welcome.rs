@@ -1,17 +1,8 @@
-// The first run (spec 0017, 0017-first-run.md; replaces spec 0011's welcome screen where they
-// differ): five steps in one window, Try it, Shortcuts, Behavior, Touchpad and Done, where every
-// setting it shows changes on the spot through settings::edit::write and is in effect at once. Drawn
-// to the approved design (pdesk-design restart/first-run-r11.html, with the More rows of
-// first-run-r15.html): Windows' title bar, a thin progress line, the step, and a footer band.
-// One drawn window with its own focus list and no child controls; the gesture picker's menu is
-// drawn in it too. Tab visits every control, so a stepper's − and + are two stops. Lives on the
-// main thread: its keys reach wndproc through main's loop. Sizes are in dip, scaled to the
-// screen's dpi when drawn. It keeps no copy of a value: it draws what settings::get() holds.
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::{Gdi::*, GdiPlus::DashStyleDash},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -32,47 +23,50 @@ use crate::ui::{self, Theme, canvas::{Bx, Canvas, buffered}, color::{mix, op}, d
 use crate::uia::{self, Node, Tree};
 
 mod draw;
+mod keyboard;
 mod pad;
 mod steps;
 
-use draw::{compose, words_of};
-use steps::{Field, Rec, Step, TAKES, commit, field_of, field_of_key, go, grow_tick, next_step, plan_pair, plan_side, rec_for, run, save, title_of};
+use draw::{Out, choice_words, compose};
+use steps::{COPILOT_ROW, Field, Rec, Step, TAKES, commit, field_of_key, field_of_recording, field_title, go, grow_tick, next_step, plan_pair, plan_side, recording_for, run, save, stop_growing};
 
 const CLASS: PCWSTR = w!("des-k-welcome");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
-const WHO: &str = "des-k first run";
+const ACCESSIBLE_NAME: &str = "des-k first run";
 
-// Layout, in dip. Two client heights only (600 and 680 with Windows' title bar), so Next moves
-// the window's bottom edge at most once.
-const W: f32 = 640.0;
-const SHORT: f32 = 568.0;
-const TALL: f32 = 648.0;
+const CLIENT_W: f32 = 640.0;
+const SHORT_CLIENT_H: f32 = 568.0;
+const TALL_CLIENT_H: f32 = 648.0;
 const GROW_MS: u32 = 150;
 const GROW_TIMER: usize = 1;
-const X0: f32 = 32.0; // the step's left edge
-const FOOT: f32 = 68.0; // the footer band
-const ROW: f32 = 52.0; // a row's least height
-const KEY_W: f32 = 160.0; // a shortcut row's key column
+const STEP_LEFT: f32 = 32.0;
+const FOOTER_H: f32 = 68.0;
+const ROW_LEAST_HEIGHT: f32 = 52.0;
+const KEY_COLUMN_W: f32 = 160.0;
+const WHEEL_NOTCH: f32 = 120.0;
+const SCROLL_PER_NOTCH: f32 = 48.0;
 
-const I_OK: &str = "\u{E73E}";
-const I_WARN: &str = "\u{E7BA}";
-const I_INFO: &str = "\u{E946}";
-const I_KEY: &str = "\u{E765}";
-const I_ADD: &str = "\u{E710}";
-const I_PEN: &str = "\u{E70F}";
-const I_DOWN: &str = "\u{E70D}";
-const I_UP: &str = "\u{E70E}";
-const I_MORE: &str = "\u{E76C}";
-const I_SETUP: &str = "\u{E713}";
+const ABOVE_THE_STEP: u8 = 0;
+const IN_THE_STEP: u8 = 1;
+const FOOTER: u8 = 2;
+const OPEN_MENU: u8 = 3;
+
+const ICON_CHECK: &str = "\u{E73E}";
+const ICON_WARNING: &str = "\u{E7BA}";
+const ICON_INFO: &str = "\u{E946}";
+const ICON_KEYBOARD: &str = "\u{E765}";
+const ICON_ADD: &str = "\u{E710}";
+const ICON_EDIT: &str = "\u{E70F}";
+const ICON_CHEVRON_DOWN: &str = "\u{E70D}";
+const ICON_CHEVRON_UP: &str = "\u{E70E}";
+const ICON_CHEVRON_RIGHT: &str = "\u{E76C}";
+const ICON_SETTINGS: &str = "\u{E713}";
 
 thread_local! {
     static FIRST: RefCell<Option<Win>> = const { RefCell::new(None) };
-    /// The last give back's result: kept until des-k exits or a later give back replaces it; a
-    /// give back that worked also goes once Windows' gestures read off again (AC-FR-5).
-    static LAST: Cell<Option<GaveBack>> = const { Cell::new(None) };
+    static LAST_GIVE_BACK: Cell<Option<GaveBack>> = const { Cell::new(None) };
 }
 
-/// What step 1 asks you to try; main tells the first run when you did.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Try {
     Switch,
@@ -82,68 +76,75 @@ pub(crate) enum Try {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Pad {
-    Windows, // Set up in, or Open, Windows Settings
+    Windows,
     ReadOn,
-    GiveBack, // Give back, or Try again
+    GiveBack,
 }
 
-/// Something you can click, focus from the keyboard, or both.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ctl {
     Next,
     Back,
     Skip,
     Field(Field),
-    Side(usize),         // focus only: a step 2 row's des-k or Windows, arrows move it
-    SideAt(usize, bool), // des-k (true) or Windows, clicked
+    Side(usize),
+    SideAt(usize, bool),
     More,
     Toggle(&'static str),
     Minus(&'static str),
     Plus(&'static str),
-    Pick(&'static str), // focus only: a choice, arrows move it
+    Pick(&'static str),
     Choice(&'static str, usize),
     Picker(usize),
     Item(usize),
     Pad(Pad),
-    Show, // Shortcut hints
+    Show,
     Cancel,
     Move,
 }
 
 impl Ctl {
-    /// The keyboard stop this control belongs to.
-    fn stop(self) -> Ctl {
+    fn keyboard_stop(self) -> Ctl {
         match self {
-            Ctl::Choice(k, _) => Ctl::Pick(k),
-            Ctl::SideAt(i, _) => Ctl::Side(i),
-            c => c,
+            Ctl::Choice(key, _) => Ctl::Pick(key),
+            Ctl::SideAt(row, _) => Ctl::Side(row),
+            ctl => ctl,
         }
     }
 
-    /// Enter presses it; on anything else Enter presses Next (AC-FR-6).
-    fn button(self) -> bool {
+    fn enter_presses_it(self) -> bool {
         !matches!(self, Ctl::Toggle(_) | Ctl::Pick(_) | Ctl::Side(_))
     }
 }
 
-// The first run is never read only: it opens before settings.toml could have gone bad.
 impl controls::Id for Ctl {
-    fn writes(self) -> bool {
+    fn writes_settings(self) -> bool {
         false
     }
 }
 
-/// Where a control sits, in window dip. Group: 0 above the step, 1 the step (clipped to its
-/// view), 2 the footer, 3 the open menu.
 type Hit = controls::Hit<Ctl, u8>;
 
-/// What the screens picture and the touchpad step draw, copied out of ws and Windows.
 #[derive(Clone, PartialEq, Default)]
 struct Pics {
     screens: Vec<crate::ws::views::ScreenInfo>,
     view: crate::ws::views::View,
     pad: Option<PadState>,
-    mouse: String, // the device under the mouse
+    screen_under_mouse: String,
+}
+
+struct Switched {
+    screen_name: String,
+    to: usize,
+    only_screen: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Grow {
+    started: Instant,
+    from: f32,
+    to: f32,
+    ms: u32,
 }
 
 struct Win {
@@ -152,33 +153,66 @@ struct Win {
     theme: Theme,
     fonts: Fonts,
     step: Step,
-    more: [bool; 5], // per step: More open
+    more_open: [bool; 5],
     tried: [bool; 3],
-    switched: Option<(String, usize, bool)>, // the screen that switched, to which workspace, the only screen
+    switched: Option<Switched>,
     scroll: f32,
-    to_end: bool, // the next layout scrolls to the end (More just opened)
+    scroll_to_end_next: bool,
     content: f32,
-    mid: (f32, f32), // the step's view: its top and bottom
+    step_view: (f32, f32),
     hits: Vec<Hit>,
     focus: Option<Ctl>,
-    kb: bool, // the focus ring shows only after a key, as in Windows
+    last_input_was_a_key: bool,
     hover: Option<Ctl>,
     press: Option<Ctl>,
-    vw: f32,
-    vh: f32,
-    cap: f32,                              // the most client height the screen has room for
-    grow: Option<(Instant, f32, f32, u32)>, // started, from, to, ms
+    client_w: f32,
+    client_h: f32,
+    tallest_client_h: f32,
+    grow: Option<Grow>,
     rec: Option<Rec>,
     refused: Option<(String, String)>,
     prompt: Option<Prompt>,
     menu: Option<Menu>,
-    error: Option<(String, String)>, // the last save that failed: what, and Windows' words
+    failed_save: Option<(String, String)>,
     pics: Pics,
     tree: Tree,
 }
 
-// Never hold the borrow across a call that comes back here: settings::edit::write reloads, and the
-// reload calls refresh().
+impl Win {
+    fn new(hwnd: HWND, scale: f32, theme: Theme, tallest_client_h: f32) -> Win {
+        Win {
+            hwnd,
+            scale,
+            theme,
+            fonts: Fonts::new(scale),
+            step: Step::Try,
+            more_open: [false; 5],
+            tried: [false; 3],
+            switched: None,
+            scroll: 0.0,
+            scroll_to_end_next: false,
+            content: 0.0,
+            step_view: (0.0, 0.0),
+            hits: vec![],
+            focus: Some(Ctl::Next),
+            last_input_was_a_key: false,
+            hover: None,
+            press: None,
+            client_w: CLIENT_W,
+            client_h: SHORT_CLIENT_H.min(tallest_client_h),
+            tallest_client_h,
+            grow: None,
+            rec: None,
+            refused: None,
+            prompt: None,
+            menu: None,
+            failed_save: None,
+            pics: Pics::default(),
+            tree: Arc::new(Mutex::new(Node::default())),
+        }
+    }
+}
+
 fn get<R>(f: impl FnOnce(&Win) -> R) -> Option<R> {
     ui::get(&FIRST, "first run get", f)
 }
@@ -188,751 +222,659 @@ fn set<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
 }
 
 fn hwnd() -> Option<HWND> {
-    get(|w| w.hwnd)
+    get(|win| win.hwnd)
+}
+
+fn is_recording() -> bool {
+    get(|win| win.rec.is_some()) == Some(true)
+}
+
+fn menu_is_open() -> bool {
+    get(|win| win.menu.is_some()) == Some(true)
+}
+
+fn is_minimized(window: HWND) -> bool {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { IsIconic(window) }.as_bool()
 }
 
 fn repaint() {
-    if let Some(h) = hwnd() {
-        unsafe { let _ = InvalidateRect(Some(h), None, false); }
+    if let Some(window) = hwnd() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        unsafe { let _ = InvalidateRect(Some(window), None, false); }
     }
 }
 
-/// Lays the window out again for its scroll, keeps the focus on a stop that is still there,
-/// and gives Narrator the step as painted.
+fn close_window(window: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = DestroyWindow(window); }
+}
+
+fn measure(win: &Win) -> Out {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { GetDC(Some(win.hwnd)) };
+    let out = compose(&mut Canvas::new(dc, false, win.scale, win.theme, &win.fonts), win);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { ReleaseDC(Some(win.hwnd), dc) };
+    out
+}
+
+fn keep_the_focus_on_a_stop_still_there(win: &mut Win) {
+    if let Some(focus) = win.focus
+        && !win.hits.iter().any(|hit| hit.ctl.keyboard_stop() == focus)
+    {
+        win.focus = Some(Ctl::Next);
+    }
+}
+
+fn give_narrator_the_step_as_painted(win: &Win, words_around_stops: Vec<Node>, narrator_reads: Vec<(Ctl, Node)>) {
+    let scale = win.scale;
+    let px = |at: Bx| RECT { left: (at.0 * scale) as i32, top: (at.1 * scale) as i32, right: ((at.0 + at.2) * scale) as i32, bottom: ((at.1 + at.3) * scale) as i32 };
+    let mut kids: Vec<Node> = words_around_stops;
+    kids.extend(narrator_reads.into_iter().map(|(ctl, mut node)| {
+        if let Some(hit) = win.hits.iter().find(|hit| hit.ctl.keyboard_stop() == ctl) {
+            node.rect = px(hit.at);
+        }
+        node.focused = win.focus == Some(ctl);
+        node
+    }));
+    let root = Node { role: UIA_PaneControlTypeId, name: ACCESSIBLE_NAME.into(), rect: px((0.0, 0.0, win.client_w, win.client_h)), kids, ..Node::default() };
+    if let Ok(mut tree) = win.tree.lock() {
+        *tree = root;
+    }
+}
+
+fn apply_layout(win: &mut Win, out: Out) -> bool {
+    let most = (out.content - (out.step_view.1 - out.step_view.0)).max(0.0);
+    let scroll = if std::mem::take(&mut win.scroll_to_end_next) { most } else { win.scroll.clamp(0.0, most) };
+    let moved = scroll != win.scroll;
+    win.scroll = scroll;
+    win.content = out.content;
+    win.step_view = out.step_view;
+    win.hits = out.hits;
+    keep_the_focus_on_a_stop_still_there(win);
+    give_narrator_the_step_as_painted(win, out.words_around_stops, out.narrator_reads);
+    moved
+}
+
 fn layout() {
     for _ in 0..2 {
-        let Some(out) = get(|w| unsafe {
-            let dc = GetDC(Some(w.hwnd));
-            let out = {
-                let mut c = Canvas::new(dc, false, w.scale, w.theme, &w.fonts);
-                compose(&mut c, w)
-            };
-            ReleaseDC(Some(w.hwnd), dc);
-            out
-        }) else {
+        let Some(out) = get(measure) else {
             return;
         };
-        let moved = set(|w| {
-            let view = out.mid.1 - out.mid.0;
-            let max = (out.content - view).max(0.0);
-            let scroll = if std::mem::take(&mut w.to_end) { max } else { w.scroll.clamp(0.0, max) };
-            let moved = scroll != w.scroll;
-            w.scroll = scroll;
-            w.content = out.content;
-            w.mid = out.mid;
-            w.hits = out.hits;
-            if let Some(f) = w.focus
-                && !w.hits.iter().any(|h| h.ctl.stop() == f)
-            {
-                w.focus = Some(Ctl::Next);
-            }
-            let s = w.scale;
-            let px = |b: Bx| RECT { left: (b.0 * s) as i32, top: (b.1 * s) as i32, right: ((b.0 + b.2) * s) as i32, bottom: ((b.1 + b.3) * s) as i32 };
-            let mut kids: Vec<Node> = out.texts;
-            kids.extend(out.said.into_iter().map(|(ctl, mut n)| {
-                if let Some(h) = w.hits.iter().find(|h| h.ctl.stop() == ctl) {
-                    n.rect = px(h.at);
-                }
-                n.focused = w.focus == Some(ctl);
-                n
-            }));
-            let root = Node { role: UIA_PaneControlTypeId, name: WHO.into(), rect: px((0.0, 0.0, w.vw, w.vh)), kids, ..Node::default() };
-            if let Ok(mut t) = w.tree.lock() {
-                *t = root;
-            }
-            moved
-        });
-        if moved != Some(true) {
+        if set(|win| apply_layout(win, out)) != Some(true) {
             break;
         }
     }
     repaint();
 }
 
-/// Reads des-k and Windows again and redraws, if the first run is open: after every settings
-/// reload and on WM_TOUCHPADS_CHANGED.
 pub fn refresh() {
     if hwnd().is_some() {
-        update_pictures();
+        took_new_pictures();
         layout();
     }
 }
 
-/// Main loop, every second and on a display change: the screens and the touchpad follow you.
 pub fn tick() {
-    if let Some(h) = hwnd()
-        && !unsafe { IsIconic(h) }.as_bool()
-        && update_pictures()
+    if let Some(window) = hwnd()
+        && !is_minimized(window)
+        && took_new_pictures()
     {
         layout();
     }
 }
 
-/// Takes a new copy of the pictures' data; true when it changed.
-fn update_pictures() -> bool {
-    // The first run changes the shared count: what lowering it moves on the screens that follow it.
-    let st = settings::get();
-    let lower = |id: &str| st.follows_shared(id).then(|| st.shared_count.saturating_sub(1).max(2));
-    let Some(view) = crate::ws::views::view(&[&lower]) else { return false };
-    let st = setup::state();
-    // A give back that worked is over once Windows' gestures read off again; a failed one
-    // stays until a later give back replaces it (AC-FR-5).
-    if st.off && LAST.get().is_some_and(|b| !b.failed()) {
-        LAST.set(None);
+fn end_a_give_back_that_worked_once_gestures_read_off(pad: &PadState) {
+    if pad.windows_gestures_off && LAST_GIVE_BACK.get().is_some_and(|give_back| !give_back.some_write_failed()) {
+        LAST_GIVE_BACK.set(None);
     }
-    let new = Pics { screens: crate::ws::views::screen_info(), view, pad: Some(st), mouse: crate::ws::switch::under_mouse().1 };
-    set(|w| {
-        let changed = w.pics != new;
-        w.pics = new;
+}
+
+fn took_new_pictures() -> bool {
+    let settings = settings::get();
+    let lowered_shared_count = |id: &str| settings.follows_shared(id).then(|| settings.shared_count.saturating_sub(1).max(2));
+    let Some(view) = crate::ws::views::view(&[&lowered_shared_count]) else { return false };
+    let pad = setup::state();
+    end_a_give_back_that_worked_once_gestures_read_off(&pad);
+    let new = Pics { screens: crate::ws::views::screen_info(), view, pad: Some(pad), screen_under_mouse: crate::ws::switch::under_mouse().1 };
+    set(|win| {
+        let changed = win.pics != new;
+        win.pics = new;
         changed
     }) == Some(true)
 }
 
 fn scroll_to(y: f32) {
-    let _ = set(|w| w.scroll = y);
+    let _ = set(|win| win.scroll = y);
     layout();
 }
 
 fn scroll_by(dy: f32) {
-    if let Some(y) = get(|w| w.scroll + dy) {
+    if let Some(y) = get(|win| win.scroll + dy) {
         scroll_to(y);
     }
 }
 
-/// Scrolls the focused stop into view, and tells Narrator.
-fn reveal() {
-    let dy = get(|w| {
-        let h = w.hits.iter().filter(|h| Some(h.ctl.stop()) == w.focus && h.group == 1).map(|h| h.at).next()?;
-        let (top, bottom) = (h.1 - 12.0, h.1 + h.3 + 12.0);
-        if top < w.mid.0 {
-            Some(top - w.mid.0)
-        } else if bottom > w.mid.1 {
-            Some(bottom - w.mid.1)
-        } else {
-            None
-        }
-    })
-    .flatten();
-    match dy {
+fn scroll_that_shows_the_focus(win: &Win) -> Option<f32> {
+    let at = win.hits.iter().filter(|hit| Some(hit.ctl.keyboard_stop()) == win.focus && hit.group == IN_THE_STEP).map(|hit| hit.at).next()?;
+    let (top, bottom) = (at.1 - 12.0, at.1 + at.3 + 12.0);
+    if top < win.step_view.0 {
+        Some(top - win.step_view.0)
+    } else if bottom > win.step_view.1 {
+        Some(bottom - win.step_view.1)
+    } else {
+        None
+    }
+}
+
+fn tell_narrator_the_focus_moved() {
+    if let Some((window, tree)) = get(|win| (win.hwnd, win.tree.clone())) {
+        uia::focus_moved(window, &tree, ACCESSIBLE_NAME);
+    }
+}
+
+fn reveal_focus() {
+    match get(scroll_that_shows_the_focus).flatten() {
         Some(dy) => scroll_by(dy),
         None => layout(),
     }
-    if let Some((h, tree)) = get(|w| (w.hwnd, w.tree.clone())) {
-        uia::focus_moved(h, &tree, WHO);
-    }
+    tell_narrator_the_focus_moved();
 }
 
-/// Starts recording; the hook swallows every key until it stops.
-fn start_rec(rec: Rec) {
-    let _ = set(|w| {
-        w.rec = Some(rec);
-        w.refused = None;
-        w.prompt = None;
-        w.menu = None;
-        w.focus = Some(Ctl::Cancel);
-    });
-    // One recording at a time.
+fn stop_other_windows_recording() {
     crate::hints::cancel_recording();
     crate::settings_page::recording::cancel_recording();
-    record::start(hwnd());
-    layout();
-    reveal();
 }
 
-fn stop_rec() {
+fn start_recording(rec: Rec) {
+    let _ = set(|win| {
+        win.rec = Some(rec);
+        win.refused = None;
+        win.prompt = None;
+        win.menu = None;
+        win.focus = Some(Ctl::Cancel);
+    });
+    stop_other_windows_recording();
+    record::start(hwnd());
+    layout();
+    reveal_focus();
+}
+
+fn stop_recording() {
     record::stop(hwnd());
-    let _ = set(|w| {
-        let f = w.rec.and_then(field_of);
-        w.rec = None;
-        w.refused = None;
-        if w.focus == Some(Ctl::Cancel) {
-            w.focus = Some(f.map_or(Ctl::Next, Ctl::Field));
+    let _ = set(|win| {
+        let field = win.rec.and_then(field_of_recording);
+        win.rec = None;
+        win.refused = None;
+        if win.focus == Some(Ctl::Cancel) {
+            win.focus = Some(field.map_or(Ctl::Next, Ctl::Field));
         }
     });
     layout();
 }
 
-/// Another window starts recording, so a recording here stops.
 pub fn cancel_recording() {
-    if get(|w| w.rec.is_some()) == Some(true) {
-        stop_rec();
+    if is_recording() {
+        stop_recording();
     }
 }
 
-/// The window the hook is recording for is this one.
-pub fn owns(h: HWND) -> bool {
-    hwnd() == Some(h)
+pub fn owns(window: HWND) -> bool {
+    hwnd() == Some(window)
 }
 
-/// The hook's WM_RECORDED: the first key down that is not a modifier, and the modifiers held
-/// with it. Every key but Esc alone is recorded (AC-FR-6).
 pub fn recorded(vk: u16, mods: u8) {
-    let Some(rec) = get(|w| w.rec).flatten() else { return };
-    if vk == VK_ESCAPE.0 && mods == 0 {
-        return stop_rec();
+    let Some(rec) = get(|win| win.rec).flatten() else { return };
+    let esc_alone = vk == VK_ESCAPE.0 && mods == 0;
+    if esc_alone {
+        return stop_recording();
     }
     let kind = match rec {
         Rec::Digits(_) => record::Kind::Digit,
-        Rec::Pair(..) => record::Kind::Arrow,
-        Rec::List(..) | Rec::Gesture(..) => record::Kind::Combo,
+        Rec::Pair { .. } => record::Kind::Arrow,
+        Rec::List { .. } | Rec::Gesture { .. } => record::Kind::Combo,
     };
     if let Err((title, sub)) = record::check(vk, mods, kind, &record::WORDS) {
-        let _ = set(|w| w.refused = Some((title.into(), sub.into())));
+        let _ = set(|win| win.refused = Some((title.into(), sub.into())));
         return layout();
     }
-    stop_rec();
-    let title = |r: Rec| field_of(r).map_or("Gestures", title_of);
+    stop_recording();
+    let title = |rec: Rec| field_of_recording(rec).map_or("Gestures", field_title);
     match rec {
         Rec::Digits(key) => run(sp::recording::plan_digits(key, mods)),
-        Rec::Pair(p, n) => run(plan_pair(p, n, mods, true, title(rec))),
-        Rec::List(..) | Rec::Gesture(..) => {
-            let combo = Combo { mods, vk };
-            match rec {
-                Rec::List(key, replace) => run(sp::recording::plan_combo(key, replace, combo)),
-                Rec::Gesture(row, times) => {
-                    if let Some(e) = sp::menu::gesture_edit(row, times, Some(Action::Combo(combo))) {
-                        commit(e, "Gestures");
-                    }
-                }
-                _ => {}
+        Rec::Pair { previous, next } => run(plan_pair(previous, next, mods, true, title(rec))),
+        Rec::List { key, replaces } => run(sp::recording::plan_combo(key, replaces, Combo { mods, vk })),
+        Rec::Gesture { row, times } => {
+            if let Some(edit) = sp::menu::gesture_edit(row, times, Some(Action::Combo(Combo { mods, vk }))) {
+                commit(edit, "Gestures");
             }
         }
     }
 }
 
-/// Step 1: you did something it asks you to try (main and the touchpad call this).
-pub(crate) fn tried(t: Try) {
+fn what_switched() -> Switched {
+    let (_, device) = crate::ws::switch::under_mouse();
+    let screens = crate::ws::views::screen_info();
+    let view = crate::ws::views::view(&[]);
+    let to = view.as_ref().and_then(|view| view.active.iter().find(|(d, _)| *d == device).map(|(_, active)| *active)).unwrap_or(0);
+    let screen_name = view.as_ref().and_then(|view| view.names.iter().find(|(d, _)| *d == device).map(|(_, name)| name.clone())).or_else(|| screens.iter().find(|screen| screen.device == device).map(|screen| screen.name.clone())).unwrap_or_default();
+    Switched { screen_name, to, only_screen: screens.len() < 2 }
+}
+
+pub(crate) fn tried(what: Try) {
     if hwnd().is_none() {
         return;
     }
-    let switched = (t == Try::Switch).then(|| {
-        let (_, dev) = crate::ws::switch::under_mouse();
-        let screens = crate::ws::views::screen_info();
-        let view = crate::ws::views::view(&[]);
-        let to = view.as_ref().and_then(|v| v.active.iter().find(|(d, _)| *d == dev).map(|(_, a)| *a)).unwrap_or(0);
-        let name = view.as_ref().and_then(|v| v.names.iter().find(|(d, _)| *d == dev).map(|(_, n)| n.clone())).or_else(|| screens.iter().find(|s| s.device == dev).map(|s| s.name.clone())).unwrap_or_default();
-        (name, to, screens.len() < 2)
-    });
-    let _ = set(|w| {
-        w.tried[t as usize] = true;
-        if let Some(sw) = switched {
-            w.switched = Some(sw);
+    let switched = (what == Try::Switch).then(what_switched);
+    let _ = set(|win| {
+        win.tried[what as usize] = true;
+        if let Some(switched) = switched {
+            win.switched = Some(switched);
         }
     });
-    update_pictures();
+    took_new_pictures();
     layout();
 }
 
-fn step_key(key: &'static str, up: bool) {
-    let s = settings::get();
+fn step_value(key: &'static str, up: bool) {
+    let settings = settings::get();
     let Some(sp::rows::Row { kind: Kind::Step { lo, hi, by, .. }, .. }) = sp::rows::find_row(key) else { return };
-    // Greyed: kept but not in use, so − and + do nothing.
-    if !sp::rows::unused(&s, key).is_empty() {
+    let not_in_use = !sp::rows::unused(&settings, key).is_empty();
+    if not_in_use {
         return;
     }
-    let v = sp::rows::value(&s, key);
-    let n = sp::rows::stepped(v, *lo, *hi, *by, up);
-    if n != v {
-        save(key, n);
+    let value = sp::rows::value(&settings, key);
+    let stepped = sp::rows::stepped(value, *lo, *hi, *by, up);
+    if stepped != value {
+        save(key, stepped);
     }
 }
 
 fn open_menu(row: usize, times: u8, family: Option<usize>) {
-    let Some(at) = get(|w| w.hits.iter().find(|h| h.ctl == Ctl::Picker(row)).map(|h| h.at)).flatten() else { return };
-    let m = Menu { row, times, family, at, focus: 0 };
-    let focus = sp::menu::menu_lines(&m, &settings::get()).iter().position(|l| l.on).unwrap_or(0);
-    let _ = set(|w| w.menu = Some(Menu { focus, ..m }));
+    let Some(at) = get(|win| win.hits.iter().find(|hit| hit.ctl == Ctl::Picker(row)).map(|hit| hit.at)).flatten() else { return };
+    let menu = Menu { row, times, digit_family: family, picker_at: at, focus: 0 };
+    let focus = sp::menu::menu_lines(&menu, &settings::get()).iter().position(|line| line.on).unwrap_or(0);
+    let _ = set(|win| win.menu = Some(Menu { focus, ..menu }));
     layout();
 }
 
 fn close_menu() {
-    let _ = set(|w| w.menu = None);
+    let _ = set(|win| win.menu = None);
     layout();
 }
 
-fn choose(i: usize) {
-    let Some(m) = get(|w| w.menu).flatten() else { return };
-    let lines = sp::menu::menu_lines(&m, &settings::get());
-    let Some(l) = lines.get(i) else { return };
-    match l.does {
-        Does::Set(a) => {
+fn choose(line: usize) {
+    let Some(menu) = get(|win| win.menu).flatten() else { return };
+    let lines = sp::menu::menu_lines(&menu, &settings::get());
+    let Some(chosen) = lines.get(line) else { return };
+    match chosen.does {
+        Does::Set(action) => {
             close_menu();
-            if let Some(e) = sp::menu::gesture_edit(m.row, m.times, a) {
-                commit(e, "Gestures");
+            if let Some(edit) = sp::menu::gesture_edit(menu.row, menu.times, action) {
+                commit(edit, "Gestures");
             }
         }
-        Does::Combo => start_rec(Rec::Gesture(m.row, m.times)),
-        Does::Family(f) => open_menu(m.row, m.times, Some(f)),
-        Does::Twice => open_menu(m.row, 2, None),
+        Does::RecordCombo => start_recording(Rec::Gesture { row: menu.row, times: menu.times }),
+        Does::OpenFamily(family) => open_menu(menu.row, menu.times, Some(family)),
+        Does::OpenTwiceMenu => open_menu(menu.row, 2, None),
     }
 }
 
-/// Give back, from here or the settings page: one result both screens show.
-pub(crate) fn give() {
-    if let Some(b) = setup::give_back() {
-        LAST.set(Some(b));
+pub(crate) fn give_back_gestures() {
+    if let Some(give_back) = setup::give_back() {
+        LAST_GIVE_BACK.set(Some(give_back));
     }
     refresh();
 }
 
-/// The last give back's result, while it lasts: the hints window and the settings page word
-/// their touchpad state from it too.
 pub(crate) fn gave_back() -> Option<GaveBack> {
-    LAST.get()
+    LAST_GIVE_BACK.get()
+}
+
+fn toggle_more() {
+    let _ = set(|win| {
+        let step = win.step.index();
+        win.more_open[step] = !win.more_open[step];
+        win.scroll_to_end_next = win.more_open[step];
+    });
+    layout();
+}
+
+fn cancel() {
+    if is_recording() {
+        stop_recording();
+        return;
+    }
+    let _ = set(|win| {
+        let field = win.prompt.take().and_then(|prompt| field_of_key(prompt.under_row));
+        win.focus = Some(field.map_or(Ctl::Next, Ctl::Field));
+    });
+    layout();
+}
+
+fn move_the_key_here() {
+    if let Some(prompt) = set(|win| win.prompt.take()).flatten() {
+        let field = field_of_key(prompt.under_row);
+        let _ = set(|win| win.focus = Some(field.map_or(Ctl::Next, Ctl::Field)));
+        commit(prompt.edit, field.map_or("Shortcuts", field_title));
+    }
 }
 
 fn act(ctl: Ctl) {
-    let Some(h) = hwnd() else { return };
-    let s = settings::get();
+    let Some(window) = hwnd() else { return };
+    let settings = settings::get();
     match ctl {
         Ctl::Next => match next_step(false) {
-            Some(st) => go(st),
-            None => unsafe { let _ = DestroyWindow(h); },
+            Some(step) => go(step),
+            None => close_window(window),
         },
         Ctl::Back => {
-            if let Some(st) = next_step(true) {
-                go(st);
+            if let Some(step) = next_step(true) {
+                go(step);
             }
         }
         Ctl::Skip => go(Step::Done),
-        Ctl::Field(f) => {
-            if let Some(r) = rec_for(f) {
-                start_rec(r);
+        Ctl::Field(field) => {
+            if let Some(rec) = recording_for(field) {
+                start_recording(rec);
             }
         }
-        Ctl::SideAt(6, desk) => {
-            if s.copilot_as_right_ctrl != desk {
-                commit(Edit::Value("copilot_as_right_ctrl", desk.into()), TAKES[6].title);
+        Ctl::SideAt(COPILOT_ROW, to_des_k) => {
+            if settings.copilot_as_right_ctrl != to_des_k {
+                commit(Edit::Value("copilot_as_right_ctrl", to_des_k.into()), TAKES[COPILOT_ROW].title);
             }
         }
-        Ctl::SideAt(i, desk) => run(plan_side(i, desk)),
+        Ctl::SideAt(row, to_des_k) => run(plan_side(row, to_des_k)),
         Ctl::Side(_) | Ctl::Pick(_) => {}
-        Ctl::More => {
-            let _ = set(|w| {
-                let i = w.step.index();
-                w.more[i] = !w.more[i];
-                w.to_end = w.more[i]; // opens on its end, as the design scrolls it
-            });
-            layout();
-        }
-        Ctl::Toggle(k) => save(k, 1 - sp::rows::value(&s, k)),
-        Ctl::Minus(k) => step_key(k, false),
-        Ctl::Plus(k) => step_key(k, true),
-        Ctl::Choice(k, i) => match sp::rows::find_row(k).map(|r| r.kind) {
-            Some(Kind::Pair(..)) => save(k, (i == 0) as i64),
-            _ => save(k, i as i64),
+        Ctl::More => toggle_more(),
+        Ctl::Toggle(key) => save(key, 1 - sp::rows::value(&settings, key)),
+        Ctl::Minus(key) => step_value(key, false),
+        Ctl::Plus(key) => step_value(key, true),
+        Ctl::Choice(key, chosen) => match sp::rows::find_row(key).map(|row| row.kind) {
+            Some(Kind::Pair(..)) => save(key, (chosen == 0) as i64),
+            _ => save(key, chosen as i64),
         },
         Ctl::Picker(row) => open_menu(row, 1, None),
         Ctl::Item(usize::MAX) => {}
-        Ctl::Item(i) => choose(i),
+        Ctl::Item(line) => choose(line),
         Ctl::Pad(Pad::Windows) => {
             setup::use_gestures();
             refresh();
         }
         Ctl::Pad(Pad::ReadOn) => save("touchpad.enabled", 1),
-        Ctl::Pad(Pad::GiveBack) => give(),
+        Ctl::Pad(Pad::GiveBack) => give_back_gestures(),
         Ctl::Show => crate::hints::show(),
-        Ctl::Cancel => {
-            if get(|w| w.rec.is_some()) == Some(true) {
-                stop_rec();
-            } else {
-                let _ = set(|w| {
-                    let f = w.prompt.take().and_then(|p| field_of_key(p.key));
-                    w.focus = Some(f.map_or(Ctl::Next, Ctl::Field));
-                });
-                layout();
-            }
-        }
-        Ctl::Move => {
-            if let Some(p) = set(|w| w.prompt.take()).flatten() {
-                let f = field_of_key(p.key);
-                let _ = set(|w| w.focus = Some(f.map_or(Ctl::Next, Ctl::Field)));
-                commit(p.edit, f.map_or("Shortcuts", title_of));
-            }
-        }
+        Ctl::Cancel => cancel(),
+        Ctl::Move => move_the_key_here(),
     }
 }
 
-/// Left and Right on a choice: it moves.
-fn change(focus: Ctl, right: bool) {
-    let s = settings::get();
-    match focus {
-        Ctl::Pick(k) => {
-            let Some(r) = sp::rows::find_row(k) else { return };
-            let n = words_of(r).len();
-            let i = sp::rows::value(&s, k) as usize;
-            let i = match r.kind {
-                Kind::Pair(..) => 1 - sp::rows::value(&s, k) as usize,
-                _ => i,
-            };
-            let to = if right { (i + 1).min(n - 1) } else { i.saturating_sub(1) };
-            if to != i {
-                act(Ctl::Choice(k, to));
-            }
-        }
-        Ctl::Side(i) => act(Ctl::SideAt(i, !right)),
-        _ => return,
-    }
-    reveal();
-}
-
-/// The open menu's keys: Up and Down move, Enter or Space picks, Esc closes or goes back.
-fn menu_key(vk: VIRTUAL_KEY) {
-    let Some(m) = get(|w| w.menu).flatten() else { return };
-    let n = sp::menu::menu_lines(&m, &settings::get()).len();
-    match vk {
-        VK_ESCAPE if m.family.is_some() || m.times == 2 => open_menu(m.row, 1, None),
-        VK_ESCAPE => close_menu(),
-        VK_UP | VK_DOWN | VK_HOME | VK_END | VK_LEFT | VK_RIGHT => {
-            let f = match vk {
-                VK_UP | VK_LEFT => m.focus.saturating_sub(1),
-                VK_DOWN | VK_RIGHT => (m.focus + 1).min(n - 1),
-                VK_HOME => 0,
-                _ => n - 1,
-            };
-            let _ = set(|w| w.menu = Some(Menu { focus: f, ..m }));
-            layout();
-        }
-        VK_RETURN | VK_SPACE => choose(m.focus),
-        _ => {}
-    }
-}
-
-/// Every stop in Tab order: above the step, the step, the footer.
-fn stops(w: &Win) -> Vec<Ctl> {
-    let mut hits: Vec<&Hit> = w.hits.iter().filter(|h| h.group != 3).collect();
-    hits.sort_by_key(|h| h.group);
-    let mut out: Vec<Ctl> = vec![];
-    for h in hits {
-        let c = h.ctl.stop();
-        if !out.contains(&c) {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn on_key(h: HWND, vk: VIRTUAL_KEY) {
-    let _ = set(|w| w.kb = true);
-    if get(|w| w.menu.is_some()) == Some(true) {
-        return menu_key(vk);
-    }
-    let focus = get(|w| w.focus).flatten();
-    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-    match vk {
-        VK_ESCAPE => {
-            let layer = get(|w| w.rec.is_some() || w.prompt.is_some()) == Some(true);
-            if layer {
-                act(Ctl::Cancel);
-                reveal();
-            } else {
-                unsafe { let _ = DestroyWindow(h); }
-            }
-        }
-        VK_TAB => {
-            let next = get(|w| {
-                let list = stops(w);
-                let i = w.focus.and_then(|f| list.iter().position(|c| *c == f));
-                let n = list.len();
-                if n == 0 {
-                    return None;
-                }
-                Some(match (i, shift) {
-                    (Some(i), false) => list[(i + 1) % n],
-                    (Some(i), true) => list[(i + n - 1) % n],
-                    (None, _) => list[0],
-                })
-            })
-            .flatten();
-            if let Some(c) = next {
-                let _ = set(|w| w.focus = Some(c));
-                reveal();
-            }
-        }
-        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
-            if let Some(f) = focus {
-                change(f, matches!(vk, VK_RIGHT | VK_DOWN));
-            }
-        }
-        VK_RETURN => match focus {
-            Some(f) if f.button() => {
-                act(f);
-                reveal();
-            }
-            _ => act(Ctl::Next),
-        },
-        VK_SPACE => {
-            if let Some(f) = focus.filter(|f| !matches!(f, Ctl::Pick(_) | Ctl::Side(_))) {
-                act(f);
-                reveal();
-            }
-        }
-        VK_PRIOR | VK_NEXT => {
-            let page = get(|w| w.mid.1 - w.mid.0 - 40.0).unwrap_or(0.0);
-            scroll_by(if vk == VK_PRIOR { -page } else { page });
-        }
-        _ => repaint(),
-    }
-}
-
-fn point(lp: LPARAM, scale: f32) -> (f32, f32) {
+fn client_point_dip(lp: LPARAM, scale: f32) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32 / scale, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / scale)
 }
 
-/// The control under a point. The step's controls count only inside its view; while the menu
-/// is open, only its lines do.
-fn hit_at(w: &Win, (x, y): (f32, f32)) -> Option<Ctl> {
-    let inside = |(hx, hy, hw, hh): Bx| x >= hx && x < hx + hw && y >= hy && y < hy + hh;
-    let menu = w.menu.is_some();
-    let shown = |h: &Hit| if menu { h.group == 3 } else { h.group != 1 || (y >= w.mid.0 && y < w.mid.1) };
-    w.hits.iter().find(|h| shown(h) && inside(h.at)).map(|h| h.ctl)
+fn hit_at(win: &Win, (x, y): (f32, f32)) -> Option<Ctl> {
+    let inside = |(left, top, width, height): Bx| x >= left && x < left + width && y >= top && y < top + height;
+    let menu_open = win.menu.is_some();
+    let can_be_hit = |hit: &Hit| if menu_open { hit.group == OPEN_MENU } else { hit.group != IN_THE_STEP || (y >= win.step_view.0 && y < win.step_view.1) };
+    win.hits.iter().find(|hit| can_be_hit(hit) && inside(hit.at)).map(|hit| hit.ctl)
 }
 
-/// Opens the first run on the screen under the mouse, or brings the open one to the front
-/// (AC-FR-1).
+fn bring_to_front(window: HWND) {
+    if is_minimized(window) {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        unsafe { let _ = ShowWindow(window, SW_RESTORE); }
+    }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetForegroundWindow(window); }
+}
+
+fn register_class(program: HINSTANCE) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: program, lpszClassName: CLASS, hCursor: arrow, ..Default::default() };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    let _fails_harmlessly_when_it_opens_again = unsafe { RegisterClassW(&class) };
+}
+
+fn set_icon(window: HWND) {
+    if let Some(icon) = crate::tray::draw_icon() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        unsafe { SendMessageW(window, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon.0 as isize))) };
+    }
+}
+
+fn tallest_client_h_that_fits(window: HWND, work: RECT, scale: f32) -> f32 {
+    let (_, frame_h) = outer_size_for_client(window, CLIENT_W, 0.0);
+    (((work.bottom - work.top) - frame_h) as f32 / scale).min(TALL_CLIENT_H)
+}
+
+fn place_so_the_tallest_step_fits_below_the_same_top(window: HWND, work: RECT, tallest_client_h: f32) {
+    let (outer_w, outer_h) = outer_size_for_client(window, CLIENT_W, SHORT_CLIENT_H.min(tallest_client_h));
+    let (_, tallest_outer_h) = outer_size_for_client(window, CLIENT_W, tallest_client_h);
+    let (x, y) = ((work.left + work.right - outer_w) / 2, ((work.top + work.bottom - tallest_outer_h) / 2).max(work.top));
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetWindowPos(window, None, x, y, outer_w, outer_h, SWP_NOZORDER | SWP_NOACTIVATE); }
+}
+
 pub fn show() {
-    if let Some(h) = hwnd() {
-        unsafe {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(h);
-        }
+    if let Some(window) = hwnd() {
+        bring_to_front(window);
         return;
     }
     ui::canvas::gdiplus();
-    unsafe {
-        let Ok(inst) = GetModuleHandleW(None) else { return };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: inst.into(),
-            lpszClassName: CLASS,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc); // fails harmlessly when it opens a second time
-        let (mon, _) = crate::ws::switch::under_mouse();
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let work = mi.rcWork;
-        // Made on the screen it opens on, so it starts at that screen's dpi.
-        let h = match CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("des-k"), STYLE, work.left, work.top, 100, 100, None, None, Some(inst.into()), None) {
-            Ok(h) => h,
-            Err(e) => return warn!("first run: no window: {e}"),
-        };
-        if let Some(icon) = crate::tray::draw_icon() {
-            SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon.0 as isize)));
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else { return };
+    let program: HINSTANCE = module.into();
+    register_class(program);
+    let work = ui::work_area_under_the_mouse();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let window = match unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("des-k"), STYLE, work.left, work.top, 100, 100, None, None, Some(program), None) } {
+        Ok(window) => window,
+        Err(e) => return warn!("first run: no window: {e}"),
+    };
+    set_icon(window);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
+    let theme = theme();
+    dark_title(window, &theme);
+    crate::ui::transitions(window, false);
+    let tallest_client_h = tallest_client_h_that_fits(window, work, scale);
+    FIRST.set(Some(Win::new(window, scale, theme, tallest_client_h)));
+    place_so_the_tallest_step_fits_below_the_same_top(window, work, tallest_client_h);
+    took_new_pictures();
+    layout();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = ShowWindow(window, SW_SHOW); }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetForegroundWindow(window); }
+}
+
+fn outer_size_for_client(window: HWND, client_w: f32, client_h: f32) -> (i32, i32) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let scale = dpi as f32 / 96.0;
+    let mut rect = RECT { left: 0, top: 0, right: (client_w * scale).round() as i32, bottom: (client_h * scale).round() as i32 };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { let _ = AdjustWindowRectExForDpi(&mut rect, STYLE, false, WINDOW_EX_STYLE(0), dpi); }
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+fn paint(window: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { BeginPaint(window, &mut paint) };
+    let mut client = RECT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { let _ = GetClientRect(window, &mut client); }
+    let _ = get(|win| {
+        buffered(dc, 0, 0, client.right, client.bottom, |back| {
+            let mut c = Canvas::new(back, true, win.scale, win.theme, &win.fonts);
+            c.boxed((0.0, 0.0, client.right as f32 / win.scale + 1.0, client.bottom as f32 / win.scale + 1.0), 0.0, win.theme.b.bg, None);
+            compose(&mut c, win);
+        })
+    });
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { let _ = EndPaint(window, &paint); }
+}
+
+fn on_wheel(wp: WPARAM) {
+    if menu_is_open() {
+        return;
+    }
+    let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+    scroll_by(-delta / WHEEL_NOTCH * SCROLL_PER_NOTCH);
+}
+
+fn on_press(window: HWND, lp: LPARAM) {
+    if is_recording() {
+        stop_recording();
+        return;
+    }
+    if get(|win| win.menu.is_some() && hit_at(win, client_point_dip(lp, win.scale)).is_none()) == Some(true) {
+        close_menu();
+        return;
+    }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { SetCapture(window) };
+    let _ = set(|win| {
+        win.last_input_was_a_key = false;
+        win.press = hit_at(win, client_point_dip(lp, win.scale));
+        if let Some(pressed) = win.press.filter(|pressed| !matches!(pressed, Ctl::Item(_))) {
+            win.focus = Some(pressed.keyboard_stop());
         }
-        let scale = GetDpiForWindow(h) as f32 / 96.0;
-        let t = theme();
-        dark_title(h, &t);
-        crate::ui::transitions(h, false); // `fastest` turns off its open animation (spec 0017 AC-6)
-        // The tallest step must fit under the title bar; on a short screen both heights cap.
-        let (_, frame) = size(h, W, 0.0);
-        let cap = (((work.bottom - work.top) - frame) as f32 / scale).min(TALL);
-        FIRST.set(Some(Win {
-            hwnd: h,
-            scale,
-            theme: t,
-            fonts: Fonts::new(scale),
-            step: Step::Try,
-            more: [false; 5],
-            tried: [false; 3],
-            switched: None,
-            scroll: 0.0,
-            to_end: false,
-            content: 0.0,
-            mid: (0.0, 0.0),
-            hits: vec![],
-            focus: Some(Ctl::Next),
-            kb: false,
-            hover: None,
-            press: None,
-            vw: W,
-            vh: SHORT.min(cap),
-            cap,
-            grow: None,
-            rec: None,
-            refused: None,
-            prompt: None,
-            menu: None,
-            error: None,
-            pics: Pics::default(),
-            tree: Arc::new(Mutex::new(Node::default())),
-        }));
-        let (ww, wh) = size(h, W, SHORT.min(cap));
-        let (_, tall) = size(h, W, cap);
-        // Placed so the tallest step fits below the same top edge.
-        let (x, y) = ((work.left + work.right - ww) / 2, ((work.top + work.bottom - tall) / 2).max(work.top));
-        let _ = SetWindowPos(h, None, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-        update_pictures();
+    });
+    repaint();
+}
+
+fn on_mouse_move(window: HWND, lp: LPARAM) {
+    let hover_changed = set(|win| {
+        let hover = hit_at(win, client_point_dip(lp, win.scale));
+        std::mem::replace(&mut win.hover, hover) != hover
+    }) == Some(true);
+    if !hover_changed {
+        return;
+    }
+    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { let _ = TrackMouseEvent(&mut track); }
+    layout();
+}
+
+fn on_release(lp: LPARAM) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    unsafe { let _ = ReleaseCapture(); }
+    let click = set(|win| {
+        let pressed = win.press.take();
+        let released = hit_at(win, client_point_dip(lp, win.scale));
+        (pressed.is_some() && pressed == released).then_some(pressed).flatten()
+    })
+    .flatten();
+    if let Some(ctl) = click {
+        act(ctl);
+    }
+    repaint();
+}
+
+fn on_size(wp: WPARAM, lp: LPARAM) {
+    if wp.0 as u32 != SIZE_MINIMIZED
+        && set(|win| {
+            win.client_w = (lp.0 & 0xFFFF) as f32 / win.scale;
+            win.client_h = ((lp.0 >> 16) & 0xFFFF) as f32 / win.scale;
+            win.menu = None;
+        })
+        .is_some()
+    {
         layout();
-        let _ = ShowWindow(h, SW_SHOW);
-        let _ = SetForegroundWindow(h);
     }
 }
 
-/// The window's outer size for a client area `cw` × `ch` dip, at its dpi.
-fn size(h: HWND, cw: f32, ch: f32) -> (i32, i32) {
-    unsafe {
-        let dpi = GetDpiForWindow(h);
-        let s = dpi as f32 / 96.0;
-        let mut r = RECT { left: 0, top: 0, right: (cw * s).round() as i32, bottom: (ch * s).round() as i32 };
-        let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), dpi);
-        (r.right - r.left, r.bottom - r.top)
+fn end_recording_and_close_the_menu_on_losing_focus() {
+    if is_recording() {
+        stop_recording();
+    }
+    if menu_is_open() {
+        close_menu();
     }
 }
 
-unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match m {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(h, &mut ps);
-                let mut r = RECT::default();
-                let _ = GetClientRect(h, &mut r);
-                let _ = get(|w| {
-                    buffered(dc, 0, 0, r.right, r.bottom, |mem| {
-                        let mut c = Canvas::new(mem, true, w.scale, w.theme, &w.fonts);
-                        c.boxed((0.0, 0.0, r.right as f32 / w.scale + 1.0, r.bottom as f32 / w.scale + 1.0), 0.0, w.theme.b.bg, None);
-                        compose(&mut c, w);
-                    })
-                });
-                let _ = EndPaint(h, &ps);
-                LRESULT(0)
-            }
-            WM_ERASEBKGND => LRESULT(1),
-            WM_KEYDOWN => {
-                on_key(h, VIRTUAL_KEY(wp.0 as u16));
-                LRESULT(0)
-            }
-            WM_TIMER if wp.0 == GROW_TIMER => {
-                grow_tick(h);
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                if get(|w| w.menu.is_some()) == Some(true) {
-                    return LRESULT(0);
-                }
-                let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-                scroll_by(-delta / 120.0 * 48.0);
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                // A click while recording only cancels it.
-                if get(|w| w.rec.is_some()) == Some(true) {
-                    stop_rec();
-                    return LRESULT(0);
-                }
-                if get(|w| w.menu.is_some() && hit_at(w, point(lp, w.scale)).is_none()) == Some(true) {
-                    close_menu();
-                    return LRESULT(0);
-                }
-                let _ = SetCapture(h);
-                let _ = set(|w| {
-                    w.kb = false;
-                    w.press = hit_at(w, point(lp, w.scale));
-                    if let Some(p) = w.press.filter(|p| !matches!(p, Ctl::Item(_))) {
-                        w.focus = Some(p.stop());
-                    }
-                });
-                repaint();
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                if set(|w| {
-                    let hover = hit_at(w, point(lp, w.scale));
-                    std::mem::replace(&mut w.hover, hover) != hover
-                }) == Some(true)
-                {
-                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
-                    let _ = TrackMouseEvent(&mut tme);
-                    layout(); // pointing at − shows what lowering moves
-                }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                let _ = set(|w| w.hover = None);
-                layout();
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
-                let click = set(|w| {
-                    let was = w.press.take();
-                    let now = hit_at(w, point(lp, w.scale));
-                    (was.is_some() && was == now).then_some(was).flatten()
-                })
-                .flatten();
-                if let Some(c) = click {
-                    act(c);
-                }
-                repaint();
-                LRESULT(0)
-            }
-            WM_SIZE => {
-                if wp.0 as u32 != SIZE_MINIMIZED
-                    && set(|w| {
-                        w.vw = (lp.0 & 0xFFFF) as f32 / w.scale;
-                        w.vh = ((lp.0 >> 16) & 0xFFFF) as f32 / w.scale;
-                        w.menu = None;
-                    })
-                    .is_some()
-                {
-                    layout();
-                }
-                LRESULT(0)
-            }
-            WM_ACTIVATE => {
-                // Recording ends when the window loses focus, and an open menu closes.
-                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    if get(|w| w.rec.is_some()) == Some(true) {
-                        stop_rec();
-                    }
-                    if get(|w| w.menu.is_some()) == Some(true) {
-                        close_menu();
-                    }
-                }
-                refresh();
-                LRESULT(0)
-            }
-            WM_GETOBJECT => match get(|w| w.tree.clone()) {
-                Some(tree) => uia::answer_tree(h, wp, lp, &tree),
-                None => DefWindowProcW(h, m, wp, lp),
-            },
-            WM_DESTROY => {
-                crate::keys::record(h, false);
-                let _ = KillTimer(Some(h), GROW_TIMER);
-                let _ = UiaReturnRawElementProvider(h, WPARAM(0), LPARAM(0), None);
-                drop(FIRST.with_borrow_mut(Option::take));
-                LRESULT(0)
-            }
-            WM_DPICHANGED => {
-                let to = *(lp.0 as *const RECT);
-                let scale = (wp.0 & 0xFFFF) as f32 / 96.0;
-                let vh = set(|w| {
-                    w.scale = scale;
-                    w.fonts = Fonts::new(scale);
-                    w.vh
-                })
-                .unwrap_or(SHORT);
-                let (ww, wh) = size(h, W, vh);
-                let _ = SetWindowPos(h, None, to.left, to.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-                layout();
-                LRESULT(0)
-            }
-            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
-                crate::ui::refresh();
-                let t = theme();
-                if set(|w| std::mem::replace(&mut w.theme, t) != t) == Some(true) {
-                    dark_title(h, &t);
-                    layout();
-                }
-                DefWindowProcW(h, m, wp, lp)
-            }
-            _ => DefWindowProcW(h, m, wp, lp),
+fn on_activate(wp: WPARAM) {
+    if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+        end_recording_and_close_the_menu_on_losing_focus();
+    }
+    refresh();
+}
+
+fn on_destroy(window: HWND) {
+    crate::keys::record(window, false);
+    stop_growing(window);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
+    unsafe { let _ = UiaReturnRawElementProvider(window, WPARAM(0), LPARAM(0), None); }
+    drop(FIRST.with_borrow_mut(Option::take));
+}
+
+fn follow_the_dpi(window: HWND, dpi: usize, suggested: RECT) {
+    let scale = dpi as f32 / 96.0;
+    let client_h = set(|win| {
+        win.scale = scale;
+        win.fonts = Fonts::new(scale);
+        win.client_h
+    })
+    .unwrap_or(SHORT_CLIENT_H);
+    let (outer_w, outer_h) = outer_size_for_client(window, CLIENT_W, client_h);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    unsafe { let _ = SetWindowPos(window, None, suggested.left, suggested.top, outer_w, outer_h, SWP_NOZORDER | SWP_NOACTIVATE); }
+    layout();
+}
+
+fn follow_the_theme(window: HWND) {
+    crate::ui::refresh();
+    let theme = theme();
+    if set(|win| std::mem::replace(&mut win.theme, theme) != theme) == Some(true) {
+        dark_title(window, &theme);
+        layout();
+    }
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn wndproc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => paint(window),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_KEYDOWN => keyboard::on_key(window, VIRTUAL_KEY(wp.0 as u16)),
+        WM_TIMER if wp.0 == GROW_TIMER => grow_tick(window),
+        WM_MOUSEWHEEL => on_wheel(wp),
+        WM_LBUTTONDOWN => on_press(window, lp),
+        WM_MOUSEMOVE => on_mouse_move(window, lp),
+        WM_MOUSELEAVE => {
+            let _ = set(|win| win.hover = None);
+            layout();
         }
+        WM_LBUTTONUP => on_release(lp),
+        WM_SIZE => on_size(wp, lp),
+        WM_ACTIVATE => on_activate(wp),
+        WM_GETOBJECT => match get(|win| win.tree.clone()) {
+            Some(tree) => return uia::answer_tree(window, wp, lp, &tree),
+            // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+            None => return unsafe { DefWindowProcW(window, msg, wp, lp) },
+        },
+        WM_DESTROY => on_destroy(window),
+        WM_DPICHANGED => {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
+            let suggested = unsafe { *(lp.0 as *const RECT) };
+            follow_the_dpi(window, wp.0 & 0xFFFF, suggested);
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            follow_the_theme(window);
+            // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+            return unsafe { DefWindowProcW(window, msg, wp, lp) };
+        }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        _ => return unsafe { DefWindowProcW(window, msg, wp, lp) },
     }
+    LRESULT(0)
 }
 
 #[cfg(test)]

@@ -1,14 +1,12 @@
-// The Motion card's chart and rows (spec 0017).
 use super::*;
 
 impl Ctx<'_, '_> {
-    /// Every des-k motion on one time axis, in the grey well, or "At once" (spec 0017 AC-11).
     pub(super) fn motion(&mut self, y: f32) -> f32 {
         let th = self.cx.c.t;
         let b = th.b;
         let s = self.s;
         let max = if (s.fade_ms.max(s.overview_fade_ms)) > 1000 { 2000.0 } else { 1000.0 };
-        let (wx, ww) = (X0 + 16.0, self.cw - 32.0);
+        let (wx, ww) = (COLUMN_X + 16.0, self.column_w - 32.0);
         let wy = y + 16.0;
         let bar = if th.hc { b.acc } else if th.dark { mix(b.acc, 0xFFFFFF, 0.28) } else { b.acc };
         let fade = s.overview_animation == settings::Animation::Fade;
@@ -62,20 +60,26 @@ impl Ctx<'_, '_> {
         };
         let h = self.measured(|c| body(c, 0.0));
         self.cx.c.boxed((wx, wy, ww, h), 6.0, b.track, Some(b.line));
-        // One image for Narrator, read as a sentence built from the lanes drawn.
-        let said = if s.fastest {
-            "Every des-k motion happens at once".to_string()
-        } else {
-            let ind = if s.indicator_enabled { format!("{} ms", s.fade_ms) } else { "nothing, it is off".into() };
-            let ov = if fade { format!("fades in and out over {} ms each", s.overview_fade_ms) } else { "has no fade".into() };
-            format!("Indicator fades out over {ind}; the overview {ov}")
-        };
-        if !self.cx.said.iter().any(|(c, _)| *c == Ctl::Chart) {
-            let s = self.cx.c.s;
-            let rect = RECT { left: (wx * s) as i32, top: (wy * s) as i32, right: ((wx + ww) * s) as i32, bottom: ((wy + h) * s) as i32 };
-            self.cx.said.push((Ctl::Chart, Node { role: UIA_ImageControlTypeId, name: said, rect, ..Node::default() }));
-        }
+        self.narrator_reads_the_chart_as_one_image((wx, wy, ww, h), the_chart_in_one_sentence(s, fade));
         body(self, wy);
         16.0 + h + 14.0
+    }
+
+    fn narrator_reads_the_chart_as_one_image(&mut self, (wx, wy, ww, h): Bx, sentence: String) {
+        if !self.cx.narrator_reads.iter().any(|(c, _)| *c == Ctl::Chart) {
+            let s = self.cx.c.s;
+            let rect = RECT { left: (wx * s) as i32, top: (wy * s) as i32, right: ((wx + ww) * s) as i32, bottom: ((wy + h) * s) as i32 };
+            self.cx.narrator_reads.push((Ctl::Chart, Node { role: UIA_ImageControlTypeId, name: sentence, rect, ..Node::default() }));
+        }
+    }
+}
+
+fn the_chart_in_one_sentence(s: &Settings, fade: bool) -> String {
+    if s.fastest {
+        "Every des-k motion happens at once".to_string()
+    } else {
+        let ind = if s.indicator_enabled { format!("{} ms", s.fade_ms) } else { "nothing, it is off".into() };
+        let ov = if fade { format!("fades in and out over {} ms each", s.overview_fade_ms) } else { "has no fade".into() };
+        format!("Indicator fades out over {ind}; the overview {ov}")
     }
 }

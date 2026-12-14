@@ -1,9 +1,3 @@
-// On-screen workspace indicator (spec 0017): a card with the workspace's number in its color, the
-// screen's name when two or more screens are plugged in, and a bar per workspace; or the dots,
-// the second style. Lines under a rule say what a send, a pin or a screen change did. It follows
-// Windows' own light or dark mode, holds, then fades through ui::motion_ms, and Narrator hears
-// each card. A layered popup faded whole, so it never takes focus or a click. Lives on the main
-// thread (its messages come through main's loop).
 use std::cell::{Cell, RefCell};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -18,33 +12,27 @@ use windows::core::w;
 use crate::settings::{self, Pos, Spot, Style};
 use crate::ui::{self, Theme, canvas::Canvas, color::{mix, op}, fonts::F};
 
-/// Also how `--quit` and the single-instance check find the running des-k.
 pub const CLASS: windows::core::PCWSTR = w!("des-k-indicator");
-/// Posted to the main loop on WM_DISPLAYCHANGE (handled there, never inside a sent message).
 pub const WM_DISPLAY_CHANGED: u32 = WM_APP + 1;
-/// Posted to the main loop when a window flashes (spec 0022): wParam is the window.
 pub const WM_ATTENTION: u32 = WM_APP + 16;
-const HSHELL_FLASH: usize = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT
+const HSHELL_FLASH: usize = (HSHELL_REDRAW | HSHELL_HIGHBIT) as usize;
 
 const FADE_TIMER: usize = 1;
 const FADE_STEP_MS: u32 = 16;
-const LINE_MS: u32 = 1500; // a card with a line stays at least this long, so it can be read
-const NOTE_MS: u32 = 3000; // a screen unplugged or back
-const PAUSED_MS: u32 = 6000; // a paused start's note: unasked, right after logon (spec 0039 AC-5)
+const A_CARD_WITH_A_LINE_STAYS_MS: u32 = 1500;
+const A_NOTE_STAYS_MS: u32 = 3000;
+const THE_PAUSED_NOTE_STAYS_MS: u32 = 6000;
 
-/// What the indicator says: `active` (0 based) of `count` on a screen, named when there are two
-/// or more, with any lines under it.
+const NEVER_FOCUSED_NEVER_CLICKED: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0);
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Card {
     pub active: usize,
     pub count: usize,
     pub screen: Option<String>,
-    /// The screen's id (spec 0016), for its own place (spec 0020 AC-9); empty uses the default.
     pub screen_id: String,
     pub lines: Vec<Line>,
-    /// This screen's workspaces with a window that flashed while hidden (spec 0022), 0 based.
     pub wants: Vec<usize>,
-    /// This screen's workspace names, 0 based; empty for none (spec 0023).
     pub names: Vec<String>,
 }
 
@@ -59,53 +47,34 @@ impl Card {
     }
 }
 
-/// One line under the rule, in the design's words (indicator r2.3). Workspaces are 0 based.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Line {
-    /// A window sent to `to`, you stay; `unpinned`: it was pinned.
     Sent { to: usize, unpinned: bool },
-    /// A quick second send brought it back onto the shown workspace.
     SentBack,
-    /// Sent to the workspace it was already on.
     Already,
     Pinned,
     Unpinned,
-    /// Workspace `n` (1 based) asked for, past the count.
     NoWorkspace { n: usize },
-    /// A screen unplugged; its windows went to `to`, the main display, or here when None.
     ScreenGone { name: String, moved: usize, to: Option<String> },
-    /// A screen back; `here`: the card is on that screen.
     ScreenBack { name: String, moved: usize, left: usize, here: bool },
-    /// A window hidden on `ws` flashed (spec 0022): `text` is the filled attention text.
     Wants { text: String, ws: usize },
-    /// A new window of `app` went hidden onto `to` by its rule (spec 0027 AC-5); you stay.
     Opened { app: String, to: usize },
-    /// state.txt could not be saved, so a switch or send hid nothing (spec 0034 AC-2).
     NotSaved,
-    /// Follow switched here because `app`'s window came forward; empty when it has no name
-    /// (spec 0038 AC-12). The Card style only.
     Followed { app: String },
-    /// A start came up paused, shown at your first input (spec 0039 AC-5).
     Paused,
-    /// A send or pin on a window of `app`, which des-k leaves alone (spec 0041 AC-5).
     LeftAlone { app: String },
 }
 
 impl Line {
-    fn note(&self) -> bool {
-        // A popup comes unasked, like a screen note, so it holds as long; so does a warning.
+    fn stays_like_a_note(&self) -> bool {
         matches!(self, Line::ScreenGone { .. } | Line::ScreenBack { .. } | Line::Wants { .. } | Line::NotSaved)
     }
 
-    /// Shown with `indicator.enabled = false` too. A window that wants you has its own switch,
-    /// `[attention] enabled` (spec 0022 AC-8); a paused start's note reports a state you may have
-    /// forgotten, not a key you pressed (spec 0039 AC-5).
     fn shows_when_off(&self) -> bool {
         matches!(self, Line::Wants { .. } | Line::Paused)
     }
 }
 
-/// The card as it is on screen.
 struct Shown {
     card: Card,
     style: Style,
@@ -114,32 +83,32 @@ struct Shown {
 }
 
 thread_local! {
-    static WND: Cell<Option<HWND>> = const { Cell::new(None) };
+    static INDICATOR_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
-    static SPOKEN: RefCell<String> = const { RefCell::new(String::new()) };
+    static NARRATOR_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
     static ALPHA: Cell<u8> = const { Cell::new(0) };
-    static STEP: Cell<u8> = const { Cell::new(255) }; // alpha lost per fade tick
-    static SHELLHOOK: Cell<u32> = const { Cell::new(0) }; // 0 until registered
+    static ALPHA_LOST_PER_TICK: Cell<u8> = const { Cell::new(255) };
+    static SHELLHOOK_MESSAGE: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Follow's line (spec 0038 AC-12): the app's name cut at 40 characters, or "A window" without one.
+const LONGEST_APP_NAME: usize = 40;
+
 fn came_forward(app: &str) -> String {
     let app = app.trim();
     if app.is_empty() {
         return "A window came forward".into();
     }
-    let mut name: String = app.chars().take(40).collect();
-    if app.chars().count() > 40 {
+    let mut name: String = app.chars().take(LONGEST_APP_NAME).collect();
+    if app.chars().count() > LONGEST_APP_NAME {
         name.push('…');
     }
     format!("{name} came forward")
 }
 
-fn windows(n: usize) -> String {
+fn count_of_windows(n: usize) -> String {
     if n == 1 { "1 window".into() } else { format!("{n} windows") }
 }
 
-/// An icon's color: grey, the warning color, or the accent a mark is drawn in (spec 0022).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ink {
     Plain,
@@ -147,8 +116,6 @@ enum Ink {
     Accent,
 }
 
-/// A line's icon (a Segoe Fluent Icons code) and its color, its title with the workspace chip
-/// that ends it, if any, and its grey second line with its own chip.
 struct Words {
     icon: char,
     ink: Ink,
@@ -160,7 +127,7 @@ struct Words {
 
 fn words(card: &Card, line: &Line, named: bool) -> Words {
     let on = card.active + 1;
-    let w = |icon: char, title: String, sub: String| Words { icon, ink: Ink::Plain, title, chip: None, sub, sub_chip: None };
+    let plain = |icon: char, title: String, sub: String| Words { icon, ink: Ink::Plain, title, chip: None, sub, sub_chip: None };
     match line {
         Line::Sent { to, unpinned } => Words {
             icon: '\u{E724}',
@@ -170,29 +137,28 @@ fn words(card: &Card, line: &Line, named: bool) -> Words {
             sub: if *unpinned { format!("Unpinned, you stay on {on}") } else { format!("You stay on {on}") },
             sub_chip: None,
         },
-        Line::SentBack => w('\u{E7A7}', format!("Window back on {on}"), String::new()),
-        Line::Already => w('\u{E73E}', format!("Window already on {on}"), String::new()),
-        Line::Pinned => w('\u{E718}', "Pinned".into(), "On every workspace of this screen".into()),
-        Line::Unpinned => w('\u{E77A}', "Unpinned".into(), format!("Only on {on} now")),
-        Line::NoWorkspace { n } => w('\u{E711}', format!("No workspace {n}"), format!("You have {}", card.count)),
+        Line::SentBack => plain('\u{E7A7}', format!("Window back on {on}"), String::new()),
+        Line::Already => plain('\u{E73E}', format!("Window already on {on}"), String::new()),
+        Line::Pinned => plain('\u{E718}', "Pinned".into(), "On every workspace of this screen".into()),
+        Line::Unpinned => plain('\u{E77A}', "Unpinned".into(), format!("Only on {on} now")),
+        Line::NoWorkspace { n } => plain('\u{E711}', format!("No workspace {n}"), format!("You have {}", card.count)),
         Line::ScreenGone { name, moved, to } => {
             let sub = match to {
-                Some(to) => format!("{} moved to {to}", windows(*moved)),
-                None => format!("{} moved here", windows(*moved)),
+                Some(to) => format!("{} moved to {to}", count_of_windows(*moved)),
+                None => format!("{} moved here", count_of_windows(*moved)),
             };
-            w('\u{E7F4}', format!("{name} unplugged"), sub)
+            plain('\u{E7F4}', format!("{name} unplugged"), sub)
         }
         Line::ScreenBack { name, moved, left, here } => {
             let title = if *here && named { "Back".to_string() } else { format!("{name} is back") };
             let sub = match (moved, left) {
-                (0, l) if *l > 0 => format!("{} could not be moved", windows(*l)),
-                (m, 0) => format!("{} returned", windows(*m)),
-                (m, l) => format!("{} returned, {l} could not be moved", windows(*m)),
+                (0, l) if *l > 0 => format!("{} could not be moved", count_of_windows(*l)),
+                (m, 0) => format!("{} returned", count_of_windows(*m)),
+                (m, l) => format!("{} returned, {l} could not be moved", count_of_windows(*m)),
             };
             let ink = if *left > 0 { Ink::Warn } else { Ink::Plain };
             Words { icon: if *left > 0 { '\u{E7BA}' } else { '\u{E7F4}' }, ink, title, chip: None, sub, sub_chip: None }
         }
-        // The bell in the accent, the marks' color: the popup and the dots say the same thing.
         Line::Wants { text, ws } => Words { icon: '\u{EA8F}', ink: Ink::Accent, title: text.clone(), chip: None, sub: "On workspace ".into(), sub_chip: Some(*ws) },
         Line::Opened { app, to } => Words {
             icon: '\u{E8A7}',
@@ -203,119 +169,94 @@ fn words(card: &Card, line: &Line, named: bool) -> Words {
             sub_chip: None,
         },
         Line::NotSaved => Words { icon: '\u{E7BA}', ink: Ink::Warn, title: "Layout can't be saved".into(), chip: None, sub: "Nothing hidden".into(), sub_chip: None },
-        Line::Followed { app } => w('\u{E8AB}', came_forward(app), String::new()),
+        Line::Followed { app } => plain('\u{E8AB}', came_forward(app), String::new()),
         Line::Paused => Words { icon: '\u{E769}', ink: Ink::Accent, title: "des-k is paused".into(), chip: None, sub: "Resume from the tray icon".into(), sub_chip: None },
-        Line::LeftAlone { app } => w('\u{E946}', format!("des-k leaves {app} alone"), String::new()),
+        Line::LeftAlone { app } => plain('\u{E946}', format!("des-k leaves {app} alone"), String::new()),
     }
 }
 
-/// What Narrator reads: the painted words, in order. Only the Card style paints names: the
-/// title, and each one right after its line's chip (spec 0023 AC-4, AC-6, AC-15).
 fn spoken(card: &Card, style: Style) -> String {
     let named = style == Style::Card && card.screen.is_some();
     let ws_name = |ws: usize| card.names.get(ws).filter(|n| style == Style::Card && !n.is_empty()).map_or(String::new(), |n| format!(", {n}"));
     let chip = |c: Option<usize>| c.map_or(String::new(), |n| format!("{}{}", n + 1, ws_name(n)));
-    let mut s = format!("Workspace {} of {}{}", card.active + 1, card.count, ws_name(card.active));
+    let mut text = format!("Workspace {} of {}{}", card.active + 1, card.count, ws_name(card.active));
     if let (true, Some(name)) = (named, &card.screen) {
-        s += &format!(", {name}");
+        text += &format!(", {name}");
     }
     for line in &card.lines {
         let w = words(card, line, named);
-        s += &format!(", {}{}", w.title, chip(w.chip));
+        text += &format!(", {}{}", w.title, chip(w.chip));
         if !w.sub.is_empty() {
-            s += &format!(", {}{}", w.sub, chip(w.sub_chip));
+            text += &format!(", {}{}", w.sub, chip(w.sub_chip));
         }
     }
-    s
+    text
 }
 
-// Sizes in dip, from the design (indicator r2.3, How it works).
-const P: f32 = 8.0; // the card's padding
-const PR: f32 = 12.0; // and its extra on the right (a media tile, not a symmetric box)
+const PADDING: f32 = 8.0;
+const EXTRA_RIGHT_PADDING: f32 = 12.0;
 const BLOCK: f32 = 60.0;
-const COL: f32 = 14.0; // between the block's column and the name's
-const MAX_W: f32 = 380.0;
-const WANT: f32 = 5.0; // a mark's dot (spec 0022)
-// Marks hang on one line under the bars' 12 dip row or the 8 dip dots, clear of a send
-// target's ring (1.5 dip out), so they line up whatever the bar above them is.
-const WANT_BAR: f32 = 14.0; // from the bars' row top
-const WANT_DOT: f32 = 13.0; // from the dots' top
-
-// A line's chip and the name after it, each this far after what comes before (spec 0023).
+const BLOCK_TO_SIDE: f32 = 14.0;
+const MAX_WIDTH: f32 = 380.0;
+const MARK_DOT: f32 = 5.0;
+const MARK_BELOW_BARS_TOP: f32 = 14.0;
+const MARK_BELOW_DOTS_TOP: f32 = 13.0;
 const CHIP_GAP: f32 = 6.0;
+const ROUNDING_SLACK: f32 = 0.01;
 
-/// The chip a line's title ends with: its width. Its number is Bold, bigger than the other
-/// surfaces' chips, because on a line it was hard to see (spec 0023 AC-6).
 fn chip_w(c: &Canvas, n: usize) -> f32 {
     (c.width(&(n + 1).to_string(), F::Bold) + 10.0).max(20.0)
 }
 
-/// Workspace `n`'s chip, 18 tall, at x, y.
 fn chip(c: &Canvas, x: f32, y: f32, n: usize) {
     let t = &c.t.b;
-    let (color, cw) = (t.ws[n % 9], chip_w(c, n));
+    let (color, w) = (t.ws[n % 9], chip_w(c, n));
     let edge = (t.ws_edge > 0.0).then(|| mix(color, 0, t.ws_edge));
-    c.boxed((x, y, cw, 18.0), 4.0, color, edge);
-    let num = (n + 1).to_string();
-    c.text(x + (cw - c.width(&num, F::Bold)) / 2.0, y, 18.0, &num, F::Bold, t.on_ws[n % 9]);
+    c.boxed((x, y, w, 18.0), 4.0, color, edge);
+    let digits = (n + 1).to_string();
+    c.text(x + (w - c.width(&digits, F::Bold)) / 2.0, y, 18.0, &digits, F::Bold, t.on_ws[n % 9]);
 }
 
-/// Where a chip after `words` starts, from the words' left: the words' trailing space is
-/// Narrator's, not a gap to draw.
 fn chip_x(c: &Canvas, words: &str, f: F) -> f32 {
     c.width(words.trim_end(), f) + CHIP_GAP
 }
 
-/// The name workspace `n` shows after a line's chip: none when `names` (the Card style's) has
-/// none for it.
 fn chip_name(names: &[String], n: usize) -> &str {
     names.get(n).map_or("", String::as_str)
 }
 
-/// A chip after `words` in font `f`, and its workspace's name: their width together.
 fn chipped(c: &Canvas, words: &str, f: F, n: usize, names: &[String]) -> f32 {
     let name = chip_name(names, n);
     chip_x(c, words, f) + chip_w(c, n) + if name.is_empty() { 0.0 } else { CHIP_GAP + c.width(name, f) }
 }
 
-/// A line's widest unwrapped run.
 fn natural(c: &Canvas, w: &Words, names: &[String]) -> f32 {
     let title = w.chip.map_or_else(|| c.width(&w.title, F::Bold), |n| chipped(c, &w.title, F::Bold, n, names));
     title.max(w.sub_chip.map_or_else(|| c.width(&w.sub, F::Small), |n| chipped(c, &w.sub, F::Small, n, names)))
 }
 
-/// The chip after a line's `words` (in the row `h` tall from `top`, the chip centered on it, so
-/// it overhangs the 16 dip sub row by 1), then the name in the words' font, cut alone when the
-/// line runs out: the words and the chip stay whole.
-#[allow(clippy::too_many_arguments)] // one call per row kind; a struct would only rename them
-fn chip_and_name(c: &Canvas, xt: f32, top: f32, h: f32, text_w: f32, words: &str, f: F, n: usize, names: &[String]) {
-    let cx = xt + chip_x(c, words, f);
-    chip(c, cx, top + (h - 18.0) / 2.0, n);
+#[allow(clippy::too_many_arguments)]
+fn chip_and_name(c: &Canvas, text_x: f32, top: f32, h: f32, text_w: f32, words: &str, f: F, n: usize, names: &[String]) {
+    let x = text_x + chip_x(c, words, f);
+    chip(c, x, top + (h - 18.0) / 2.0, n);
     let name = line_name(c, text_w, words, f, n, names);
     if !name.is_empty() {
-        c.text(cx + chip_w(c, n) + CHIP_GAP, top, h, &name, f, c.t.b.tx);
+        c.text(x + chip_w(c, n) + CHIP_GAP, top, h, &name, f, c.t.b.tx);
     }
 }
 
-/// The name after a line's chip, cut to what is left of `text_w`.
 fn line_name(c: &Canvas, text_w: f32, words: &str, f: F, n: usize, names: &[String]) -> String {
-    // The card may be sized to this very line, and the sums round apart by a hair (at 150% the
-    // room came out 0.000004 short of the name); far under a pixel, so it never shows.
-    let room = text_w - chip_x(c, words, f) - chip_w(c, n) - CHIP_GAP + 0.01;
+    let room = text_w - chip_x(c, words, f) - chip_w(c, n) - CHIP_GAP + ROUNDING_SLACK;
     c.fit_name(chip_name(names, n), f, room)
 }
 
-/// The mark under workspace `i`'s bar or dot, centered on `cx` from `top`, when it has one.
-fn want(c: &Canvas, card: &Card, i: usize, cx: f32, top: f32) {
+fn wants_mark(c: &Canvas, card: &Card, i: usize, center_x: f32, top: f32) {
     if card.wants.contains(&i) {
-        c.fill_rr((cx - WANT / 2.0, top, WANT, WANT), WANT / 2.0, op(c.t.b.acc));
+        c.fill_rr((center_x - MARK_DOT / 2.0, top, MARK_DOT, MARK_DOT), MARK_DOT / 2.0, op(c.t.b.acc));
     }
 }
 
-/// The lines under the rule from `y`: icons centered in a column `icon_w` wide at `x`, the text
-/// `gap` to its right and `text_w` wide, a chip followed by its workspace's name from `names`.
-/// Returns their height.
-#[allow(clippy::too_many_arguments)] // the card's columns, measured once and drawn once
+#[allow(clippy::too_many_arguments)]
 fn lines(c: &Canvas, x: f32, y: f32, icon_w: f32, gap: f32, text_w: f32, all: &[Words], names: &[String]) -> f32 {
     let t = &c.t.b;
     let mut h = 0.0;
@@ -323,7 +264,7 @@ fn lines(c: &Canvas, x: f32, y: f32, icon_w: f32, gap: f32, text_w: f32, all: &[
         if i > 0 {
             h += 8.0;
         }
-        let (top, xt) = (y + h, x + icon_w + gap);
+        let (top, text_x) = (y + h, x + icon_w + gap);
         let glyph = w.icon.to_string();
         let ink = match w.ink {
             Ink::Plain => t.tx2,
@@ -333,92 +274,143 @@ fn lines(c: &Canvas, x: f32, y: f32, icon_w: f32, gap: f32, text_w: f32, all: &[
         c.text(x + (icon_w - c.width(&glyph, F::Icon)) / 2.0, top, 20.0, &glyph, F::Icon, ink);
         let title_h = match w.chip {
             Some(n) => {
-                c.text(xt, top, 20.0, &w.title, F::Bold, t.tx);
-                chip_and_name(c, xt, top, 20.0, text_w, &w.title, F::Bold, n, names);
+                c.text(text_x, top, 20.0, &w.title, F::Bold, t.tx);
+                chip_and_name(c, text_x, top, 20.0, text_w, &w.title, F::Bold, n, names);
                 20.0
             }
-            None => c.para(xt, top, text_w, 20.0, &[(&w.title, F::Bold, t.tx)]),
+            None => c.para(text_x, top, text_w, 20.0, &[(&w.title, F::Bold, t.tx)]),
         };
         let sub_h = match w.sub_chip {
             _ if w.sub.is_empty() => 0.0,
             Some(n) => {
-                c.text(xt, top + title_h + 2.0, 16.0, &w.sub, F::Small, t.tx2);
-                chip_and_name(c, xt, top + title_h + 2.0, 16.0, text_w, &w.sub, F::Small, n, names);
+                c.text(text_x, top + title_h + 2.0, 16.0, &w.sub, F::Small, t.tx2);
+                chip_and_name(c, text_x, top + title_h + 2.0, 16.0, text_w, &w.sub, F::Small, n, names);
                 20.0
             }
-            None => c.para(xt, top + title_h, text_w, 16.0, &[(&w.sub, F::Small, t.tx2)]),
+            None => c.para(text_x, top + title_h, text_w, 16.0, &[(&w.sub, F::Small, t.tx2)]),
         };
         h += (title_h + sub_h).max(20.0);
     }
     h
 }
 
-/// A workspace's bar or dot `w` by `h` with radius `r`: in its color when `lit`, with the ring
-/// of a sent target.
-fn mark(c: &Canvas, b: (f32, f32, f32, f32), r: f32, i: usize, lit: bool, target: bool) {
+fn bar_or_dot(c: &Canvas, at: (f32, f32, f32, f32), r: f32, i: usize, lit: bool, sent_here: bool) {
     let t = &c.t.b;
-    let color = if lit { t.ws[i % 9] } else { t.bar_off };
+    let color = if lit { t.ws[i % 9] } else { t.bar_unlit };
     let edge = (lit && t.bar_edge > 0.0).then(|| mix(color, 0, t.bar_edge));
-    c.boxed(b, r, color, edge);
-    if target {
-        let (x, y, w, h) = b;
+    c.boxed(at, r, color, edge);
+    if sent_here {
+        let (x, y, w, h) = at;
         c.stroke_rr((x - 1.5, y - 1.5, w + 3.0, h + 3.0), r + 1.5, 1.0, op(t.tx2));
     }
 }
 
-/// Draws `card` in `style` with its top left at x, y (or only measures, on a measuring Canvas),
-/// and returns its size. `edge`: draw the 1 px edge too, for a preview; on screen Windows
-/// draws it (ui::border). The settings page and the first run draw their previews with this.
+struct Lit {
+    active: usize,
+    pinned: bool,
+    sent_to: Option<usize>,
+}
+
+impl Lit {
+    fn of(card: &Card) -> Lit {
+        let sent_to = card.lines.iter().find_map(|l| match l {
+            Line::Sent { to, .. } | Line::Opened { to, .. } => Some(*to),
+            _ => None,
+        });
+        Lit { active: card.active, pinned: card.lines.contains(&Line::Pinned), sent_to }
+    }
+
+    fn lit(&self, i: usize) -> bool {
+        i == self.active || self.pinned || self.sent_to == Some(i)
+    }
+}
+
+struct Side<'a> {
+    title: Option<&'a str>,
+    title_is_ws_name: bool,
+    screen_line: Option<&'a str>,
+    marked: bool,
+    text_w: f32,
+}
+
+fn draw_block_name_and_bars(c: &Canvas, x: f32, y: f32, card: &Card, lit: &Lit, side: &Side) {
+    let t = &c.t.b;
+    let color = t.ws[card.active % 9];
+    let ring = (t.ws_edge > 0.0).then(|| mix(color, 0, t.ws_edge));
+    c.boxed((x + PADDING, y + PADDING, BLOCK, BLOCK), 4.0, color, ring);
+    let digits = (card.active + 1).to_string();
+    c.text(x + PADDING + (BLOCK - c.width(&digits, F::Number)) / 2.0, y + PADDING, BLOCK, &digits, F::Number, t.on_ws[card.active % 9]);
+    let side_x = x + PADDING + BLOCK + BLOCK_TO_SIDE;
+    let under_title = if side.screen_line.is_none() { 10.0 } else if side.marked { 4.0 } else { 6.0 };
+    let side_h = side.title.map_or(0.0, |_| 20.0 + side.screen_line.map_or(0.0, |_| 16.0) + under_title) + 12.0 + if side.marked { MARK_BELOW_BARS_TOP + MARK_DOT - 12.0 } else { 0.0 };
+    let mut row = y + PADDING + (BLOCK - side_h) / 2.0;
+    if let Some(title) = side.title {
+        let shown = if side.title_is_ws_name { c.fit_name(title, F::Bold, side.text_w) } else { c.fit(title, F::Bold, side.text_w) };
+        c.text(side_x, row, 20.0, &shown, F::Bold, t.tx);
+        row += 20.0;
+        if let Some(screen) = side.screen_line {
+            c.text(side_x, row, 16.0, &c.fit(screen, F::Small, side.text_w), F::Small, t.tx2);
+            row += 16.0;
+        }
+        row += under_title;
+    }
+    let mut bar_x = side_x;
+    for i in 0..card.count {
+        let (bar_w, bar_h) = if i == card.active { (28.0, 8.0) } else if lit.lit(i) { (14.0, 6.0) } else { (14.0, 4.0) };
+        bar_or_dot(c, (bar_x, row + (12.0 - bar_h) / 2.0, bar_w, bar_h), bar_h / 2.0, i, lit.lit(i), lit.sent_to == Some(i));
+        wants_mark(c, card, i, bar_x + bar_w / 2.0, row + MARK_BELOW_BARS_TOP);
+        bar_x += bar_w + 6.0;
+    }
+}
+
+fn draw_dots(c: &Canvas, x: f32, y: f32, card: &Card, lit: &Lit) {
+    let mut dot_x = x;
+    for i in 0..card.count {
+        let dot_w = if i == card.active { 24.0 } else { 8.0 };
+        bar_or_dot(c, (dot_x, y, dot_w, 8.0), 4.0, i, lit.lit(i), lit.sent_to == Some(i));
+        wants_mark(c, card, i, dot_x + dot_w / 2.0, y + MARK_BELOW_DOTS_TOP);
+        dot_x += dot_w + 8.0;
+    }
+}
+
 fn draw(c: &Canvas, x: f32, y: f32, style: Style, card: &Card, edge: bool) -> (f32, f32) {
     let t = &c.t.b;
     let named = style == Style::Card && card.screen.is_some();
     let all: Vec<Words> = card.lines.iter().map(|l| words(card, l, named)).collect();
-    let pinned = card.lines.contains(&Line::Pinned);
-    let target = card.lines.iter().find_map(|l| match l {
-        Line::Sent { to, .. } | Line::Opened { to, .. } => Some(*to),
-        _ => None,
-    });
-    let lit = |i: usize| i == card.active || pinned || target == Some(i);
-    // Only the Card style shows names (spec 0023 AC-4); the dots' lines end at the chip.
+    let lit = Lit::of(card);
     let names: &[String] = if style == Style::Card { &card.names } else { &[] };
-    let text_nat = all.iter().map(|w| natural(c, w, names)).fold(0.0, f32::max);
-    // The side column's title: the workspace's name, else the screen's; with both, the screen's
-    // moves to a small line under the name.
+    let text_natural_w = all.iter().map(|w| natural(c, w, names)).fold(0.0, f32::max);
     let ws_name = chip_name(names, card.active);
     let screen = card.screen.as_deref().filter(|_| named);
     let title = Some(ws_name).filter(|n| !n.is_empty()).or(screen);
     let screen_line = screen.filter(|_| !ws_name.is_empty());
     let rule_px = c.s.floor().max(1.0) / c.s;
-    // A row of marks under the bars or dots grows the card by their reach below the row.
     let marked = card.wants.iter().any(|&i| i < card.count);
 
-    // Card: block, name and bars; lines in the block's and the name's columns.
-    // Dots: a pill; lines in a 16 wide icon column.
     let (w, pad_x, icon_w, gap, rows_top) = match style {
         Style::Card => {
             let bars: f32 = (0..card.count).map(|i| if i == card.active { 28.0 } else { 14.0 }).sum::<f32>() + 6.0 * card.count.saturating_sub(1) as f32;
             let title_w = title.map_or(0.0, |n| c.width(n, F::Bold)).max(screen_line.map_or(0.0, |n| c.width(n, F::Small)));
-            (((P + BLOCK + COL + bars.max(title_w).max(text_nat) + PR + P).ceil()).min(MAX_W), P, BLOCK, COL, P + BLOCK)
+            (((PADDING + BLOCK + BLOCK_TO_SIDE + bars.max(title_w).max(text_natural_w) + EXTRA_RIGHT_PADDING + PADDING).ceil()).min(MAX_WIDTH), PADDING, BLOCK, BLOCK_TO_SIDE, PADDING + BLOCK)
         }
         Style::Dots => {
             let dots: f32 = (0..card.count).map(|i| if i == card.active { 24.0 } else { 8.0 }).sum::<f32>() + 8.0 * card.count.saturating_sub(1) as f32;
             let pad = if all.is_empty() { 16.0 } else { 12.0 };
-            let reach = if marked { WANT_DOT + WANT - 8.0 } else { 0.0 };
-            ((pad + dots.max(if all.is_empty() { 0.0 } else { 26.0 + text_nat }) + pad).ceil().min(MAX_W), pad, 16.0, 10.0, 12.0 + 8.0 + reach)
+            let marks_reach = if marked { MARK_BELOW_DOTS_TOP + MARK_DOT - 8.0 } else { 0.0 };
+            ((pad + dots.max(if all.is_empty() { 0.0 } else { 26.0 + text_natural_w }) + pad).ceil().min(MAX_WIDTH), pad, 16.0, 10.0, 12.0 + 8.0 + marks_reach)
         }
     };
     let text_w = match style {
-        Style::Card => w - P - BLOCK - COL - PR - P,
+        Style::Card => w - PADDING - BLOCK - BLOCK_TO_SIDE - EXTRA_RIGHT_PADDING - PADDING,
         Style::Dots => w - 2.0 * pad_x - icon_w - gap,
     };
-    // Measured first, so the card is drawn once at its final size.
-    let (rule_gap, after) = match style {
+    let (rule_gap, after_rule) = match style {
         Style::Card => (8.0, 8.0),
         Style::Dots => (12.0, 8.0),
     };
-    let lines_h = if all.is_empty() { 0.0 } else { rule_gap + rule_px + after + lines(&c.measuring(), 0.0, 0.0, icon_w, gap, text_w, &all, names) };
+    let lines_h = if all.is_empty() { 0.0 } else { rule_gap + rule_px + after_rule + lines(&c.measuring(), 0.0, 0.0, icon_w, gap, text_w, &all, names) };
     let bottom = match (style, all.is_empty()) {
-        (Style::Card, _) => P,
+        (Style::Card, _) => PADDING,
         (Style::Dots, true) => 12.0,
         (Style::Dots, false) => 10.0,
     };
@@ -428,237 +420,242 @@ fn draw(c: &Canvas, x: f32, y: f32, style: Style, card: &Card, edge: bool) -> (f
     }
 
     let radius = if style == Style::Dots && all.is_empty() { h / 2.0 } else { 8.0 };
-    c.boxed((x, y, w, h), radius, t.card, edge.then_some(t.edge));
+    c.boxed((x, y, w, h), radius, t.card, edge.then_some(t.popup_edge));
     match style {
-        Style::Card => {
-            let color = t.ws[card.active % 9];
-            let ring = (t.ws_edge > 0.0).then(|| mix(color, 0, t.ws_edge));
-            c.boxed((x + P, y + P, BLOCK, BLOCK), 4.0, color, ring);
-            let num = (card.active + 1).to_string();
-            c.text(x + P + (BLOCK - c.width(&num, F::Number)) / 2.0, y + P, BLOCK, &num, F::Number, t.on_ws[card.active % 9]);
-            let side = x + P + BLOCK + COL;
-            // Name and screen line, then bars, fit the 60 dip block: 20 + 16 + 6 + 12, or with
-            // marks under the bars 20 + 16 + 4 + 12 + 7, so the card never grows (handoff).
-            let under = if screen_line.is_none() { 10.0 } else if marked { 4.0 } else { 6.0 };
-            let side_h = title.map_or(0.0, |_| 20.0 + screen_line.map_or(0.0, |_| 16.0) + under) + 12.0 + if marked { WANT_BAR + WANT - 12.0 } else { 0.0 };
-            let mut row = y + P + (BLOCK - side_h) / 2.0;
-            if let Some(title) = title {
-                let shown = if ws_name.is_empty() { c.fit(title, F::Bold, text_w) } else { c.fit_name(title, F::Bold, text_w) };
-                c.text(side, row, 20.0, &shown, F::Bold, t.tx);
-                row += 20.0;
-                if let Some(screen) = screen_line {
-                    c.text(side, row, 16.0, &c.fit(screen, F::Small, text_w), F::Small, t.tx2);
-                    row += 16.0;
-                }
-                row += under;
-            }
-            let mut bx = side;
-            for i in 0..card.count {
-                let (bw, bh) = if i == card.active { (28.0, 8.0) } else if lit(i) { (14.0, 6.0) } else { (14.0, 4.0) };
-                mark(c, (bx, row + (12.0 - bh) / 2.0, bw, bh), bh / 2.0, i, lit(i), target == Some(i));
-                want(c, card, i, bx + bw / 2.0, row + WANT_BAR);
-                bx += bw + 6.0;
-            }
-        }
-        Style::Dots => {
-            let (mut dx, dy) = (x + pad_x, y + 12.0);
-            for i in 0..card.count {
-                let dw = if i == card.active { 24.0 } else { 8.0 };
-                mark(c, (dx, dy, dw, 8.0), 4.0, i, lit(i), target == Some(i));
-                want(c, card, i, dx + dw / 2.0, dy + WANT_DOT);
-                dx += dw + 8.0;
-            }
-        }
+        Style::Card => draw_block_name_and_bars(c, x, y, card, &lit, &Side { title, title_is_ws_name: !ws_name.is_empty(), screen_line, marked, text_w }),
+        Style::Dots => draw_dots(c, x + pad_x, y + 12.0, card, &lit),
     }
     if !all.is_empty() {
-        let ry = y + rows_top + rule_gap;
-        c.fill_rr((x + pad_x, ry, w - 2.0 * pad_x, rule_px), 0.0, op(t.line));
-        lines(c, x + pad_x, ry + rule_px + after, icon_w, gap, text_w, &all, names);
+        let rule_y = y + rows_top + rule_gap;
+        c.fill_rr((x + pad_x, rule_y, w - 2.0 * pad_x, rule_px), 0.0, op(t.line));
+        lines(c, x + pad_x, rule_y + rule_px + after_rule, icon_w, gap, text_w, &all, names);
     }
     (w, h)
 }
 
-/// The settings page's and the first run's preview of `style` (spec 0017 AC-IND-10): `card`
-/// drawn with its top left at x, y, edge included. Returns its size.
-#[cfg_attr(not(test), allow(dead_code))] // called by the settings page and first run slices
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn draw_preview(c: &Canvas, x: f32, y: f32, style: Style, card: &Card) -> (f32, f32) {
     draw(c, x, y, style, card, true)
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+fn fill(dc: HDC, rect: &RECT, color: u32) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     unsafe {
-        match msg {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                ui::get(&SHOWN, "indicator paint", |s| {
-                    ui::canvas::buffered(hdc, 0, 0, rc.right, rc.bottom, |mem| {
-                        let bg = CreateSolidBrush(ui::color::cref(s.theme.b.card));
-                        FillRect(mem, &rc, bg);
-                        let _ = DeleteObject(bg.into());
-                        let fonts = ui::fonts::fonts(s.scale);
-                        draw(&Canvas::new(mem, true, s.scale, s.theme, &fonts), 0.0, 0.0, s.style, &s.card, false);
-                    });
-                });
-                let _ = EndPaint(hwnd, &ps);
-                LRESULT(0)
-            }
-            WM_TIMER if wp.0 == FADE_TIMER => {
-                // First tick ends the hold; then fade a step per tick.
-                SetTimer(Some(hwnd), FADE_TIMER, FADE_STEP_MS, None);
-                let a = ALPHA.get().saturating_sub(STEP.get());
-                ALPHA.set(a);
-                if a == 0 {
-                    let _ = KillTimer(Some(hwnd), FADE_TIMER);
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                } else {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
-                }
-                LRESULT(0)
-            }
-            // A card on screen follows a theme change (spec 0017 AC-2).
-            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
-                ui::refresh();
-                let t = ui::system_theme();
-                if ui::set(&SHOWN, "indicator theme", |s| std::mem::replace(&mut s.theme, t) != t) == Some(true) {
-                    ui::border(hwnd, t.b.edge);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-            WM_GETOBJECT => {
-                let text = SPOKEN.with(|s| s.try_borrow().map(|s| s.clone()).unwrap_or_default());
-                crate::uia::answer(hwnd, wp, lp, text)
-            }
-            // Screens can take a while to light up after a wake (spec 0016 AC-18).
-            WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
-                crate::ws::screens::woke();
-                LRESULT(1)
-            }
-            WM_DISPLAYCHANGE => {
-                let _ = PostMessageW(Some(hwnd), WM_DISPLAY_CHANGED, WPARAM(0), LPARAM(0));
-                LRESULT(0)
-            }
-            // Only posts: the main loop owns `ws` (spec 0022). Each blink sends one, and a stop
-            // sends none (tried 2026-11-19).
-            m if m != 0 && m == SHELLHOOK.get() => {
-                if wp.0 == HSHELL_FLASH {
-                    let _ = PostMessageW(Some(hwnd), WM_ATTENTION, WPARAM(lp.0 as usize), LPARAM(0));
-                }
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
-        }
+        let brush = CreateSolidBrush(ui::color::cref(color));
+        FillRect(dc, rect, brush);
+        let _ = DeleteObject(brush.into());
     }
 }
 
-/// Create the window up front, so it exists for --quit and display-change messages.
+fn paint(hwnd: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+    let mut client = RECT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    ui::get(&SHOWN, "indicator paint", |shown| {
+        ui::canvas::buffered(dc, 0, 0, client.right, client.bottom, |back| {
+            fill(back, &client, shown.theme.b.card);
+            let fonts = ui::fonts::fonts(shown.scale);
+            draw(&Canvas::new(back, true, shown.scale, shown.theme, &fonts), 0.0, 0.0, shown.style, &shown.card, false);
+        });
+    });
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let _ = unsafe { EndPaint(hwnd, &paint) };
+}
+
+fn end_the_hold_or_fade_one_step(hwnd: HWND) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    unsafe { SetTimer(Some(hwnd), FADE_TIMER, FADE_STEP_MS, None) };
+    let alpha = ALPHA.get().saturating_sub(ALPHA_LOST_PER_TICK.get());
+    ALPHA.set(alpha);
+    if alpha == 0 {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        unsafe {
+            let _ = KillTimer(Some(hwnd), FADE_TIMER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    } else {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA); }
+    }
+}
+
+fn follow_the_theme(hwnd: HWND) {
+    ui::refresh();
+    let theme = ui::system_theme();
+    if ui::set(&SHOWN, "indicator theme", |shown| std::mem::replace(&mut shown.theme, theme) != theme) == Some(true) {
+        ui::border(hwnd, theme.b.popup_edge);
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    }
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == FADE_TIMER => {
+            end_the_hold_or_fade_one_step(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            follow_the_theme(hwnd);
+            // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_GETOBJECT => {
+            let text = NARRATOR_TEXT.with(|text| text.try_borrow().map(|text| text.clone()).unwrap_or_default());
+            crate::uia::answer(hwnd, wp, lp, text)
+        }
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
+            crate::ws::screens::woke();
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => {
+            // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+            unsafe { let _ = PostMessageW(Some(hwnd), WM_DISPLAY_CHANGED, WPARAM(0), LPARAM(0)); }
+            LRESULT(0)
+        }
+        m if m != 0 && m == SHELLHOOK_MESSAGE.get() => {
+            if wp.0 == HSHELL_FLASH {
+                // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+                unsafe { let _ = PostMessageW(Some(hwnd), WM_ATTENTION, WPARAM(lp.0 as usize), LPARAM(0)); }
+            }
+            LRESULT(0)
+        }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
 pub fn init() {
     let _ = window();
 }
 
 fn window() -> Option<HWND> {
-    if let Some(h) = WND.get() {
+    if let Some(h) = INDICATOR_WINDOW.get() {
         return Some(h);
     }
     ui::canvas::gdiplus();
-    // No-activate and see-through to the mouse: never steals focus, never takes a click.
-    let h = ui::popup(CLASS, Some(wndproc), WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, true)?;
-    // An admin des-k would drop `des-k --quit` from a normal terminal otherwise (spec 0008).
+    let h = ui::popup(CLASS, Some(wndproc), NEVER_FOCUSED_NEVER_CLICKED, true)?;
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     if let Err(e) = unsafe { ChangeWindowMessageFilterEx(h, WM_CLOSE, MSGFLT_ALLOW, None) } {
         warn!("indicator: WM_CLOSE not let in from normal programs: {e}");
     }
-    // How the taskbar hears a window flash (spec 0022). No message filter on purpose: one would
-    // let any program fake a flash.
-    let id = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
-    if id != 0 && unsafe { RegisterShellHookWindow(h) }.as_bool() {
-        SHELLHOOK.set(id);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    let shellhook_message = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    if shellhook_message != 0 && unsafe { RegisterShellHookWindow(h) }.as_bool() {
+        SHELLHOOK_MESSAGE.set(shellhook_message);
     } else {
         error!("indicator: no shell hook, so a window flashing on a hidden workspace will show nothing");
     }
-    WND.set(Some(h));
+    INDICATOR_WINDOW.set(Some(h));
     Some(h)
 }
 
-/// Whether a popup on `mon` would get in your way (spec 0022 AC-7): presentation mode on any
-/// screen, or a full screen app in front on `mon` itself, so a video on another screen does not
-/// silence it.
 pub fn busy(mon: HMONITOR) -> bool {
     use windows::Win32::UI::Shell::{QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     let Ok(state) = (unsafe { SHQueryUserNotificationState() }) else { return false };
     if state == QUNS_PRESENTATION_MODE {
         return true;
     }
-    let full = [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_APP].contains(&state);
-    full && unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) } == mon
+    let full_screen = [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_APP].contains(&state);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
+    full_screen && unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) } == mon
 }
 
-/// How long a card with these lines stays before it fades, given the `hold_ms` setting.
 fn hold_for(lines: &[Line], hold_ms: u32) -> u32 {
     if lines.contains(&Line::Paused) {
-        PAUSED_MS
-    } else if lines.iter().any(Line::note) {
-        NOTE_MS
+        THE_PAUSED_NOTE_STAYS_MS
+    } else if lines.iter().any(Line::stays_like_a_note) {
+        A_NOTE_STAYS_MS
     } else if !lines.is_empty() {
-        hold_ms.max(LINE_MS)
+        hold_ms.max(A_CARD_WITH_A_LINE_STAYS_MS)
     } else {
         hold_ms
     }
 }
 
-/// Show `card` centered on `mon`'s work area, replacing whatever the indicator shows.
+fn alpha_lost_per_tick(full: u8, fade_ms: u32) -> u8 {
+    let ticks = (ui::motion_ms(fade_ms) / FADE_STEP_MS).max(1);
+    (full as u32).div_ceil(ticks) as u8
+}
+
+fn scale_of(mon: HMONITOR) -> f32 {
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y); }
+    dpi_x as f32 / 96.0
+}
+
+fn measured(style: Style, card: &Card, scale: f32, theme: Theme) -> (f32, f32) {
+    let fonts = ui::fonts::fonts(scale);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let screen = unsafe { GetDC(None) };
+    let size = draw(&Canvas::new(screen, false, scale, theme, &fonts), 0.0, 0.0, style, card, false);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { ReleaseDC(None, screen) };
+    size
+}
+
+fn work_area(mon: HMONITOR) -> RECT {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    let _ = unsafe { GetMonitorInfoW(mon, &mut info) };
+    info.rcWork
+}
+
 pub fn show(mon: HMONITOR, card: Card) {
-    let st = settings::get();
-    if !st.indicator_enabled && !card.lines.iter().any(Line::shows_when_off) {
+    let settings = settings::get();
+    if !settings.indicator_enabled && !card.lines.iter().any(Line::shows_when_off) {
         return;
     }
     let Some(h) = window() else { return };
-    let style = st.indicator_style;
+    let style = settings.indicator_style;
     let card = styled(card, style);
     let theme = ui::system_theme();
-    let (mut dx, mut dy) = (96u32, 96u32);
-    unsafe { let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy); }
-    let scale = dx as f32 / 96.0;
-    let fonts = ui::fonts::fonts(scale);
-    let (w, ht) = unsafe {
-        let dc = GetDC(None);
-        let size = draw(&Canvas::new(dc, false, scale, theme, &fonts), 0.0, 0.0, style, &card, false);
-        ReleaseDC(None, dc);
-        size
-    };
+    let scale = scale_of(mon);
+    let (w, ht) = measured(style, &card, scale, theme);
     let (w, ht) = ((w * scale).ceil() as i32, (ht * scale).ceil() as i32);
 
-    let hold = hold_for(&card.lines, st.hold_ms);
-    // Enough steps to fade from full to 0 in about fade_ms; 0 hides on the first tick.
-    let full = (theme.b.alpha * 255.0).round() as u8;
-    let ticks = (ui::motion_ms(st.fade_ms) / FADE_STEP_MS).max(1);
-    STEP.set((full as u32).div_ceil(ticks) as u8);
+    let hold = hold_for(&card.lines, settings.hold_ms);
+    let full = (theme.b.popup_opacity * 255.0).round() as u8;
+    ALPHA_LOST_PER_TICK.set(alpha_lost_per_tick(full, settings.fade_ms));
     ALPHA.set(full);
     let text = spoken(&card, style);
-    let pos = st.indicator_pos_for(&card.screen_id);
-    let stored = SHOWN.with(|s| s.try_borrow_mut().map(|mut s| *s = Some(Shown { card, style, scale, theme })).is_ok());
+    let pos = settings.indicator_pos_for(&card.screen_id);
+    let stored = SHOWN.with(|shown| shown.try_borrow_mut().map(|mut shown| *shown = Some(Shown { card, style, scale, theme })).is_ok());
     if !stored {
         return warn!("indicator: skipped, a message came back in while the card was painted");
     }
-    let _ = SPOKEN.with(|s| s.try_borrow_mut().map(|mut s| *s = text.clone()));
+    let _ = NARRATOR_TEXT.with(|narrator| narrator.try_borrow_mut().map(|mut narrator| *narrator = text.clone()));
+    let (x, y) = place(work_area(mon), w, ht, pos, scale);
+    ui::border(h, theme.b.popup_edge);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     unsafe {
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let (x, y) = place(mi.rcWork, w, ht, pos, scale);
-        ui::border(h, theme.b.edge);
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), full, LWA_ALPHA);
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, ht, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        // Painted now, not when the loop is next idle: a card shown again kept the previous
-        // card's picture for a frame (a 60 fps recording, 2026-11-22). The paint reads only SHOWN.
-        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
-        SetTimer(Some(h), FADE_TIMER, hold, None);
     }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+    unsafe { let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_UPDATENOW); }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    unsafe { SetTimer(Some(h), FADE_TIMER, hold, None) };
     crate::uia::notify(h, &text, "des-k indicator", false);
 }
 
-/// `card` as `style` shows it: the dots show a follow as any switch, with no line (spec 0038 AC-13).
 fn styled(mut card: Card, style: Style) -> Card {
     if style == Style::Dots {
         card.lines.retain(|l| !matches!(l, Line::Followed { .. }));
@@ -666,8 +663,6 @@ fn styled(mut card: Card, style: Style) -> Card {
     card
 }
 
-/// The card's top left on `work` for a card `w` by `h` px (spec 0020 AC-7, AC-8). Pure, so the
-/// tests can run it; every `show` runs it again, so a card that grows keeps its anchor (AC-10).
 pub(crate) fn place(work: RECT, w: i32, h: i32, pos: Pos, scale: f32) -> (i32, i32) {
     let RECT { left: l, top: t, right: r, bottom: b } = work;
     let gap = (pos.gap as f32 * scale).round() as i32;
@@ -688,7 +683,6 @@ pub(crate) fn place(work: RECT, w: i32, h: i32, pos: Pos, scale: f32) -> (i32, i
             (at(l, r, pos.x, w), at(t, b, pos.y, h))
         }
     };
-    // Always inside the work area; a card bigger than it keeps its left or top edge on it.
     (x.min(r - w).max(l), y.min(b - h).max(t))
 }
 
@@ -703,10 +697,8 @@ mod tests {
         place(WORK, w, h, Pos { spot, ..Pos::default() }, 1.5)
     }
 
-    // AC-7: the gap is 24 px at 100% scale, so 36 at 150%, and the other axis stays centered.
-    // Center keeps today's place, so nobody's indicator moves on upgrade.
     #[test]
-    fn spots_sit_a_scaled_gap_from_their_edges() {
+    fn spots_sit_a_scaled_gap_from_their_edges_and_center_keeps_the_place_from_before_spots() {
         let (w, h) = (300, 120);
         assert_eq!(at(Spot::TopLeft, w, h), (36, 36));
         assert_eq!(at(Spot::Top, w, h), (810, 36));
@@ -717,15 +709,12 @@ mod tests {
         assert_eq!(at(Spot::BottomLeft, w, h), (36, 1040 - 36 - 120));
         assert_eq!(at(Spot::Bottom, w, h), (810, 884));
         assert_eq!(at(Spot::BottomRight, w, h), (1584, 884));
-        // A second screen to the left, above the taskbar: the place follows its work area.
-        let left = RECT { left: -2560, top: 0, right: 0, bottom: 1392 };
-        assert_eq!(place(left, w, h, Pos { spot: Spot::TopRight, gap: 0, ..Pos::default() }, 1.0), (-300, 0));
+        let left_of_main = RECT { left: -2560, top: 0, right: 0, bottom: 1392 };
+        assert_eq!(place(left_of_main, w, h, Pos { spot: Spot::TopRight, gap: 0, ..Pos::default() }, 1.0), (-300, 0));
     }
 
-    // AC-8, AC-10: a custom place is the card's center in percent, pulled back inside the work
-    // area; a card that grows keeps its center, and one bigger than the screen keeps its top left.
     #[test]
-    fn custom_is_a_center_kept_inside_the_screen() {
+    fn custom_is_a_center_in_percent_kept_inside_the_screen_and_a_card_too_big_keeps_its_top_left() {
         let custom = |x, y| Pos { spot: Spot::Custom, x, y, ..Pos::default() };
         assert_eq!(place(WORK, 300, 120, custom(100.0, 100.0), 1.0), (1620, 920));
         assert_eq!(place(WORK, 300, 120, custom(0.0, 0.0), 1.0), (0, 0));
@@ -736,7 +725,6 @@ mod tests {
         assert_eq!(place(WORK, 2400, 1200, Pos { spot: Spot::BottomRight, ..Pos::default() }, 1.0), (0, 0));
     }
 
-    // A card that grows stays anchored at its edges: the bottom right corner holds still.
     #[test]
     fn a_growing_card_keeps_its_corner() {
         let (a, b) = (at(Spot::BottomRight, 300, 120), at(Spot::BottomRight, 300, 180));
@@ -747,10 +735,8 @@ mod tests {
         Card::new(active, 4, screen.then(|| "DELL U2720Q".to_string()))
     }
 
-    // The words are the design's; a send names the target in its chip and where you stay, and
-    // "Back" is said only when the card itself names that screen.
     #[test]
-    fn lines_say_what_happened() {
+    fn lines_say_what_happened_in_the_designs_words_and_back_only_on_the_screen_the_card_names() {
         let c = card(1, true);
         let w = words(&c, &Line::Sent { to: 2, unpinned: false }, true);
         assert_eq!((w.title.as_str(), w.chip, w.sub.as_str()), ("Window sent to ", Some(2), "You stay on 2"));
@@ -758,22 +744,19 @@ mod tests {
         assert_eq!(words(&c, &Line::NoWorkspace { n: 7 }, true).sub, "You have 4");
         let back = Line::ScreenBack { name: "DELL U2720Q".into(), moved: 3, left: 2, here: true };
         assert_eq!(words(&c, &back, true).title, "Back");
-        assert_eq!(words(&c, &back, false).title, "DELL U2720Q is back"); // the dots name no screen
+        assert_eq!(words(&c, &back, false).title, "DELL U2720Q is back");
         assert_eq!(words(&c, &back, true).sub, "3 windows returned, 2 could not be moved");
         assert_eq!(words(&c, &back, true).ink, Ink::Warn);
         let none = Line::ScreenBack { name: "X".into(), moved: 0, left: 2, here: true };
         assert_eq!(words(&c, &none, true).sub, "2 windows could not be moved");
         let gone = Line::ScreenGone { name: "LG HDR 4K".into(), moved: 1, to: Some("Built-in display".into()) };
         assert_eq!(words(&c, &gone, true).sub, "1 window moved to Built-in display");
-        // A rule never switches a screen (spec 0027 AC-5): the note names where it opened, and that you stay.
         let opened = words(&c, &Line::Opened { app: "Notepad".into(), to: 2 }, true);
         assert_eq!((opened.title.as_str(), opened.chip, opened.sub.as_str()), ("Notepad opened on ", Some(2), "You stay on 2"));
     }
 
-    // Spec 0038 AC-12: a switch you didn't press says whose window caused it, never a blank, and
-    // a long name can't push the card past its width.
     #[test]
-    fn a_follow_names_the_app_that_came_forward() {
+    fn a_follow_names_the_app_that_came_forward_never_a_blank_and_the_dots_show_the_switch_alone() {
         let said = |app: &str| words(&card(1, true), &Line::Followed { app: app.into() }, true).title;
         assert_eq!(said("Slack"), "Slack came forward");
         assert_eq!(said(""), "A window came forward");
@@ -781,7 +764,6 @@ mod tests {
         let long = "Microsoft Teams (work or school) Preview Edition";
         assert_eq!(said(long), "Microsoft Teams (work or school) Preview… came forward");
         assert_eq!(said(&long[..40]), format!("{} came forward", &long[..40]), "40 fit whole");
-        // AC-13: the dots have no room for words; they show the switch alone.
         let followed = card(1, true).with(Line::Followed { app: "Slack".into() });
         assert_eq!(styled(followed.clone(), Style::Dots).lines, []);
         assert_eq!(styled(followed.clone(), Style::Card), followed);
@@ -794,10 +776,8 @@ mod tests {
         assert_eq!(spoken(&card(0, true), Style::Dots), "Workspace 1 of 4");
     }
 
-    // Spec 0023 AC-15: Narrator hears a name where the card paints one, the title and right
-    // after a line's chip, and nowhere the card paints none: Dots, or a workspace with no name.
     #[test]
-    fn narrator_reads_the_names_the_card_paints() {
+    fn narrator_reads_a_name_only_where_the_card_paints_one() {
         let names = |c: Card| Card { names: vec!["Mail".into(), String::new(), "Code".into(), String::new()], ..c };
         let sent = names(card(2, true)).with(Line::Sent { to: 0, unpinned: false });
         assert_eq!(spoken(&sent, Style::Card), "Workspace 3 of 4, Code, DELL U2720Q, Window sent to 1, Mail, You stay on 3");
@@ -808,12 +788,10 @@ mod tests {
         assert_eq!(spoken(&wants, Style::Card), "Workspace 2 of 4, Slack misses you, On workspace 3, Code");
     }
 
-    // Spec 0023 AC-4: a name and the screen line under it fit beside the number block, with or
-    // without marks, so naming a workspace never makes the card jump in height; the Dots style
-    // shows no names, so its card is the same size named or not.
     #[test]
-    fn a_name_never_changes_the_cards_height() {
+    fn naming_a_workspace_never_makes_the_card_jump_in_height_with_or_without_marks() {
         let fonts = Fonts::new(1.0);
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
         let dc = unsafe { GetDC(None) };
         let c = Canvas::new(dc, false, 1.0, LIGHT, &fonts);
         let named = |c: Card| Card { names: vec!["Mail".into(), "Code".into(), "Research".into(), String::new()], ..c };
@@ -826,13 +804,13 @@ mod tests {
             let dots = draw(&c, 0.0, 0.0, Style::Dots, &plain, true);
             assert_eq!(draw(&c, 0.0, 0.0, Style::Dots, &named(plain.clone()), true), dots, "{plain:?}");
         }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
         unsafe { ReleaseDC(None, dc) };
     }
 
-    // Spec 0023 AC-6: a card grows to fit a line's name, so that name shows whole at every
-    // scale; only a line wider than the card's 380 dip cut is cut, and then only the name.
     #[test]
-    fn a_line_shows_the_name_it_was_sized_for() {
+    fn a_card_grows_so_a_lines_name_shows_whole_at_every_scale_and_only_a_name_past_380_dip_is_cut() {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
         let dc = unsafe { GetDC(None) };
         let names: Vec<String> = vec!["Mail".into(), "Code".into(), "Research".into(), "Quarterly planning and budget review for the board".into()];
         for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
@@ -840,20 +818,18 @@ mod tests {
             let c = Canvas::new(dc, false, s, LIGHT, &fonts);
             for (to, whole) in [(2, true), (3, false)] {
                 let card = Card { names: names.clone(), ..card(1, true) }.with(Line::Sent { to, unpinned: false });
-                let text_w = draw(&c, 0.0, 0.0, Style::Card, &card, true).0 - P - BLOCK - COL - PR - P;
+                let text_w = draw(&c, 0.0, 0.0, Style::Card, &card, true).0 - PADDING - BLOCK - BLOCK_TO_SIDE - EXTRA_RIGHT_PADDING - PADDING;
                 let shown = line_name(&c, text_w, "Window sent to ", F::Bold, to, &names);
                 assert_eq!(shown == names[to], whole, "{s}: {shown}");
                 assert!(shown.ends_with('…') != whole && !shown.is_empty(), "{s}: {shown}");
             }
         }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
         unsafe { ReleaseDC(None, dc) };
     }
 
-    // Spec 0039 AC-5: a paused start's note is the one reminder that reaches you at logon, so it
-    // must show even with the indicator turned off, and stay long enough to be read unasked; the
-    // indicator off still silences ordinary cards, and other notes keep their 3 s.
     #[test]
-    fn the_paused_note_shows_with_the_indicator_off_and_stays_6_s() {
+    fn the_paused_note_shows_with_the_indicator_off_and_stays_6_s_since_it_is_the_one_reminder_at_logon() {
         assert!(Line::Paused.shows_when_off());
         assert!(!Line::NotSaved.shows_when_off(), "only attention and the paused note pass the switch");
         let paused = card(1, true).with(Line::Paused);
@@ -863,8 +839,6 @@ mod tests {
         assert_eq!(spoken(&paused, Style::Card), "Workspace 2 of 4, DELL U2720Q, des-k is paused, Resume from the tray icon");
     }
 
-    /// Draws every state the design shows to target/indicator/ PNGs, to compare by eye with
-    /// pdesk-design/restart/captures/ir5-* (spec 0017 AC-1).
     #[test]
     #[ignore]
     fn render() {
@@ -910,7 +884,6 @@ mod tests {
                 "long-line",
                 Card::new(0, 4, Some("Built-in display".into())).with(Line::ScreenGone { name: "LG ULTRAGEAR 27GR95QE OLED Gaming Monitor".into(), moved: 2, to: None }),
             ),
-            // Spec 0022: the popup, and the marks every later card carries.
             ("wants", wants(Card::new(0, 4, dell()), &[2]).with(Line::Wants { text: "Slack misses you".into(), ws: 2 })),
             ("wants-one-screen", wants(Card::new(0, 4, None), &[2]).with(Line::Wants { text: "Slack misses you".into(), ws: 2 })),
             ("wants-two", wants(Card::new(0, 4, dell()), &[1, 3]).with(Line::Wants { text: "Outlook misses you".into(), ws: 3 })),
@@ -919,13 +892,10 @@ mod tests {
                 wants(Card::new(1, 6, dell()), &[4]).with(Line::Wants { text: "Microsoft Teams (work or school) wants you back on that call right now".into(), ws: 4 }),
             ),
             ("marked-switch", wants(Card::new(1, 4, dell()), &[2])),
-            // Spec 0038 AC-12: a follow's switch says why.
             ("followed", Card::new(2, 4, dell()).with(Line::Followed { app: "Slack".into() })),
             ("marked-one-screen", wants(Card::new(0, 4, None), &[2, 3])),
             ("marked-sent", wants(Card::new(1, 4, dell()), &[2]).with(sent(false))),
             ("marked-nine", wants(Card::new(6, 9, dell()), &[0, 4, 8])),
-            // Spec 0023: the handoff's scenes i1 to i13 (names-*); every state above shows the
-            // bigger line chip with no names (i5, i6b), and the dots draw these with no names.
             ("names", named(Card::new(1, 4, dell()))),
             ("names-one-screen", named(Card::new(0, 4, None))),
             ("names-unnamed", named(Card::new(3, 4, dell()))),
@@ -957,7 +927,6 @@ mod tests {
                 "names-rtl",
                 Card { names: vec!["מסמכים".into(), String::new(), String::new(), "البريد الوارد".into()], ..Card::new(3, 4, dell()) }.with(Line::Sent { to: 0, unpinned: false }),
             ),
-            // Spec 0027 AC-5: a rule hid a new window; its chip shows the workspace's name, else its number.
             ("opened", Card::new(1, 4, dell()).with(Line::Opened { app: "Notepad".into(), to: 2 })),
             ("names-opened", named(Card::new(1, 4, dell())).with(Line::Opened { app: "Slack".into(), to: 0 })),
             ("opened-long", named(Card::new(1, 4, dell())).with(Line::Opened { app: "Microsoft Teams (work or school)".into(), to: 2 })),
@@ -973,6 +942,7 @@ mod tests {
                 let sname = if style == Style::Card { "card" } else { "dots" };
                 for (name, card) in &states {
                     let card = &styled(card.clone(), style);
+                    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
                     let (w, h) = unsafe {
                         let dc = GetDC(None);
                         let size = draw(&Canvas::new(dc, false, s, t, &fonts), 0.0, 0.0, style, card, true);
@@ -981,10 +951,8 @@ mod tests {
                     };
                     let (pw, ph) = (((w + 48.0) * s).ceil() as i32, ((h + 48.0) * s).ceil() as i32);
                     let path = dir.join(format!("{sname}-{name}-{tname}.png"));
-                    ui::tests::save_png(pw, ph, &path, |dc| unsafe {
-                        let bg = CreateSolidBrush(ui::color::cref(backdrop(&t)));
-                        FillRect(dc, &RECT { left: 0, top: 0, right: pw, bottom: ph }, bg);
-                        let _ = DeleteObject(bg.into());
+                    ui::tests::save_png(pw, ph, &path, |dc| {
+                        fill(dc, &RECT { left: 0, top: 0, right: pw, bottom: ph }, backdrop(&t));
                         draw_preview(&Canvas::new(dc, true, s, t, &fonts), 24.0, 24.0, style, card);
                     });
                 }

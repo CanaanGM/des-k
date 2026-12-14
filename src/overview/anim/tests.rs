@@ -1,10 +1,7 @@
-// The motion tests: a fade eases out and ends at full strength.
 use super::*;
 
-// The fade must end exactly at full strength, or the overview would stay a little see
-// through for as long as it is open; and exactly at nothing on close (AC-11).
 #[test]
-fn a_fade_eases_out_and_ends_exactly_at_full_strength() {
-    assert_eq!((ease(0.0), ease(1.0)), (0.0, 1.0));
-    assert!(ease(0.5) > 0.5, "ease out covers most of the way early, then settles");
+fn a_fade_ends_exactly_at_full_strength_or_the_overview_stays_a_little_see_through() {
+    assert_eq!((ease_out_squared_not_cubed(0.0), ease_out_squared_not_cubed(1.0)), (0.0, 1.0));
+    assert!(ease_out_squared_not_cubed(0.5) > 0.5, "ease out covers most of the way early, then settles");
 }

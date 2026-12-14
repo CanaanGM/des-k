@@ -1,17 +1,20 @@
-// The Apps section: a rule per app, its workspace and screen menus, and what each writes
-// (spec 0027).
 use super::*;
 use crate::settings_page::choosers::{Choice, Mark};
-use super::workspaces::ws_label;
+use super::workspaces::ws_label_and_is_grey;
 use super::screens::screen_called;
 
-const APP_WS_W: f32 = 184.0; // an Apps rule's workspace menu (spec 0027)
-const APP_SCREEN_W: f32 = 204.0; // and its screen menu
+const RULE_WS_MENU_W: f32 = 184.0;
+const RULE_SCREEN_MENU_W: f32 = 204.0;
+
+struct RuleColumns {
+    icon_x: f32,
+    name_x: f32,
+    name_w: f32,
+    ws_menu_x: f32,
+    screen_menu_x: f32,
+}
 
 impl Ctx<'_, '_> {
-    // ---- Apps (spec 0027 AC-13): an Add card, then the rules, as approved in
-    // pdesk-design/apps/apps-design.html r1 ----
-
     pub(super) fn app_add(&mut self, y: f32) -> f32 {
         let bw = self.cx.btn_w("Add app", Some(I_ADD));
         self.row(y, "Add an app", &[t("Pick an app that's open now. Its rule starts where its window is now.")], (bw, 32.0), |c, x, y| {
@@ -19,13 +22,12 @@ impl Ctx<'_, '_> {
         }, None)
     }
 
-    /// Where a rule row's parts sit: the icon at `x`, then the name, the two menus and remove.
-    fn app_cols(&self) -> (f32, f32, f32, f32, f32) {
-        let (x, w) = (X0 + 16.0, self.cw - 32.0);
+    fn rule_columns(&self) -> RuleColumns {
+        let (x, w) = (COLUMN_X + 16.0, self.column_w - 32.0);
         let remove = x + w - 32.0;
-        let screen = remove - 12.0 - APP_SCREEN_W;
-        let ws = screen - 12.0 - APP_WS_W;
-        (x, x + 40.0, (ws - 16.0 - x - 40.0).max(40.0), ws, screen)
+        let screen = remove - 12.0 - RULE_SCREEN_MENU_W;
+        let ws = screen - 12.0 - RULE_WS_MENU_W;
+        RuleColumns { icon_x: x, name_x: x + 40.0, name_w: (ws - 16.0 - x - 40.0).max(40.0), ws_menu_x: ws, screen_menu_x: screen }
     }
 
     pub(super) fn app_rules(&mut self, y: f32) -> f32 {
@@ -34,13 +36,13 @@ impl Ctx<'_, '_> {
         self.header(y, "Rules", Some(n.min(99) as u8), "");
         let (plain, bold) = ("New windows only · ", "your screens stay");
         let rw = self.cx.c.width(plain, F::Small) + self.cx.c.width(bold, F::SmallBold);
-        self.cx.c.para(X0 + self.cw - 16.0 - rw, y + 11.0, rw + 1.0, 16.0, &[(plain, F::Small, b.tx2), (bold, F::SmallBold, b.tx)]);
+        self.cx.c.para(COLUMN_X + self.column_w - 16.0 - rw, y + 11.0, rw + 1.0, 16.0, &[(plain, F::Small, b.tx2), (bold, F::SmallBold, b.tx)]);
         let mut h = 38.0;
         if n == 0 {
-            return h + self.apps_empty(y + h);
+            return h + self.no_rules_yet(y + h);
         }
-        let (_, name, _, ws, screen) = self.app_cols();
-        for (text, x) in [("App", name), ("Workspace", ws), ("Screen", screen)] {
+        let cols = self.rule_columns();
+        for (text, x) in [("App", cols.name_x), ("Workspace", cols.ws_menu_x), ("Screen", cols.screen_menu_x)] {
             self.cx.c.text(x, y + h, 33.0, text, F::Small, b.tx2);
         }
         h += 33.0;
@@ -51,16 +53,13 @@ impl Ctx<'_, '_> {
         h
     }
 
-    /// One row: the app's icon and name while it runs, else its key; under the name its note,
-    /// or its key, or Not running; then its workspace and screen menus and remove. An app left
-    /// alone has no screen menu and no note (spec 0041 AC-11).
     fn app_row(&mut self, y: f32, i: usize) -> f32 {
         let b = self.cx.c.t.b;
         let (key, rule) = app_rows(self.s)[i];
-        let (x, nx, nw, wx, sx) = self.app_cols();
-        let seen = self.w.pics.apps.iter().find(|a| a.key == *key).cloned();
+        let RuleColumns { icon_x: x, name_x: nx, name_w: nw, ws_menu_x: wx, screen_menu_x: sx } = self.rule_columns();
+        let seen = self.w.pics.open_apps.iter().find(|a| a.key == *key).cloned();
         let name = seen.as_ref().map_or_else(|| key.clone(), |a| a.name.clone());
-        let note = rule.and_then(|rule| app_note(&self.w.pics.view, self.s, rule));
+        let note = rule.and_then(|rule| app_note_and_is_warning(&self.w.pics.view, self.s, rule));
         let note_ink = |warn: bool| if warn { b.warn } else { b.tx2 };
         let sub_h = match &note {
             Some((text, warn)) => self.measured(|c| c.cx.c.para(nx + 18.0, 0.0, nw - 18.0, 16.0, &[(text, F::Small, note_ink(*warn))])),
@@ -86,38 +85,37 @@ impl Ctx<'_, '_> {
             }
             None if seen.is_none() => self.cx.c.text(nx, ty + 22.0, 16.0, "Not running", F::Small, b.tx2),
             None => {
-                // A Store app's id is long and spelled as the file holds it.
-                let f = if key.contains('!') { F::Mono } else { F::Small };
+                let is_store_app_id = key.contains('!');
+                let f = if is_store_app_id { F::Mono } else { F::Small };
                 let k = self.cx.c.fit(key, f, nw);
                 self.cx.c.text(nx, ty + 22.0, 16.0, &k, f, b.tx2);
             }
         }
         let my = y + (h - 32.0) / 2.0;
         let Some(rule) = rule else {
-            self.cx.say(Ctl::AppWs(i), UIA_ComboBoxControlTypeId, &format!("Workspace for {name}"), "", self.cx.ro, (None, Some(LEAVE_ALONE.into())));
-            self.app_picker(Ctl::AppWs(i), (wx, my, APP_WS_W), Mark::Glyph(I_ALONE), LEAVE_ALONE, false);
-            self.app_x(i, sx + APP_SCREEN_W + 12.0, my, &name);
+            self.cx.say(Ctl::AppWs(i), UIA_ComboBoxControlTypeId, &format!("Workspace for {name}"), "", self.cx.read_only, (None, Some(LEAVE_ALONE.into())));
+            self.menu_button(Ctl::AppWs(i), (wx, my, RULE_WS_MENU_W), Mark::Glyph(I_ALONE), LEAVE_ALONE, false);
+            self.remove_rule_button(i, sx + RULE_SCREEN_MENU_W + 12.0, my, &name);
             return h;
         };
-        let (ws, grey) = ws_label(self.s, rule.screen.as_deref(), rule.workspace);
+        let (ws, grey) = ws_label_and_is_grey(self.s, rule.screen.as_deref(), rule.workspace);
         let screen = rule.screen.as_deref().map_or_else(|| "Any screen".to_string(), |id| self.screen_called(id));
         let help = note.as_ref().map_or(String::new(), |(text, _)| text.clone());
-        self.cx.say(Ctl::AppWs(i), UIA_ComboBoxControlTypeId, &format!("Workspace for {name}"), &help, self.cx.ro, (None, Some(ws.clone())));
-        self.app_picker(Ctl::AppWs(i), (wx, my, APP_WS_W), Mark::Chip(rule.workspace), &ws, grey);
-        self.cx.say(Ctl::AppScreen(i), UIA_ComboBoxControlTypeId, &format!("Screen for {name}"), "", self.cx.ro, (None, Some(screen.clone())));
-        self.app_picker(Ctl::AppScreen(i), (sx, my, APP_SCREEN_W), Mark::Glyph(I_SCREEN), &screen, false);
-        self.app_x(i, sx + APP_SCREEN_W + 12.0, my, &name);
+        self.cx.say(Ctl::AppWs(i), UIA_ComboBoxControlTypeId, &format!("Workspace for {name}"), &help, self.cx.read_only, (None, Some(ws.clone())));
+        self.menu_button(Ctl::AppWs(i), (wx, my, RULE_WS_MENU_W), Mark::Chip(rule.workspace), &ws, grey);
+        self.cx.say(Ctl::AppScreen(i), UIA_ComboBoxControlTypeId, &format!("Screen for {name}"), "", self.cx.read_only, (None, Some(screen.clone())));
+        self.menu_button(Ctl::AppScreen(i), (sx, my, RULE_SCREEN_MENU_W), Mark::Glyph(I_SCREEN), &screen, false);
+        self.remove_rule_button(i, sx + RULE_SCREEN_MENU_W + 12.0, my, &name);
         h
     }
 
-    /// A menu button, as the screen chooser draws one: a workspace's chip and name, or a mark
-    /// (a screen, a picture) and a name.
-    pub(super) fn app_picker(&mut self, ctl: Ctl, (x, y, w): (f32, f32, f32), mark: Mark, label: &str, grey: bool) {
+    pub(super) fn menu_button(&mut self, ctl: Ctl, (x, y, w): (f32, f32, f32), mark: Mark, label: &str, grey: bool) {
         let b = self.cx.c.t.b;
-        if matches!(self.w.chooser, Some((from, ..)) if from == ctl) {
-            self.cx.field((x, y, w, 32.0), b.card, Some(b.acc));
+        let open = matches!(self.w.chooser, Some((from, ..)) if from == ctl);
+        let fill = if open { b.card } else if self.cx.hovered(ctl) && !self.cx.read_only { mix(b.track, b.tx, 0.05) } else { b.track };
+        if open {
+            self.cx.field((x, y, w, 32.0), fill, Some(b.acc));
         } else {
-            let fill = if self.cx.hovered(ctl) && !self.cx.ro { mix(b.track, b.tx, 0.05) } else { b.track };
             self.cx.field((x, y, w, 32.0), fill, None);
         }
         let mut tx = x + 10.0;
@@ -130,49 +128,50 @@ impl Ctx<'_, '_> {
                 self.cx.icon(tx, y, 32.0, g, F::Icon, b.tx2);
                 tx += 26.0;
             }
-            Mark::Stack => {
-                // Two pictures, the front one masked by the button's own fill (spec 0028 AC-11).
-                let fill = if matches!(self.w.chooser, Some((from, ..)) if from == ctl) { b.card } else if self.cx.hovered(ctl) && !self.cx.ro { mix(b.track, b.tx, 0.05) } else { b.track };
-                self.cx.icon(tx + 4.0, y - 3.0, 32.0, I_PIC, F::IconSmall, mix(fill, b.tx2, 0.6));
-                let gw = self.cx.c.width(I_PIC, F::IconSmall);
-                self.cx.c.fill_rr((tx - 1.0, y + 11.0, gw + 2.0, 14.0), 2.0, op(fill));
-                self.cx.icon(tx, y + 2.0, 32.0, I_PIC, F::IconSmall, b.tx2);
+            Mark::PictureSet => {
+                self.draw_two_pictures_the_front_one_masked_by(fill, tx, y);
                 tx += 26.0;
             }
         }
         let cw = self.cx.c.width(I_CHEV, F::IconTiny);
         let shown = self.cx.c.fit(label, F::Body, x + w - 18.0 - cw - tx);
-        self.cx.c.text(tx, y, 32.0, &shown, F::Body, if grey || self.cx.ro { b.tx2 } else { b.tx });
+        self.cx.c.text(tx, y, 32.0, &shown, F::Body, if grey || self.cx.read_only { b.tx2 } else { b.tx });
         self.cx.icon(x + w - 10.0 - cw, y, 32.0, I_CHEV, F::IconTiny, b.tx2);
         self.cx.ring((x, y, w, 32.0), 6.0, ctl);
-        self.cx.hit(ctl, (x, y, w, 32.0), 1);
+        self.cx.hit(ctl, (x, y, w, 32.0), IN_COLUMN);
     }
 
-    /// A rule's remove button: an × that shows its square under the pointer.
-    fn app_x(&mut self, i: usize, x: f32, y: f32, name: &str) {
+    fn draw_two_pictures_the_front_one_masked_by(&mut self, fill: u32, tx: f32, y: f32) {
+        let b = self.cx.c.t.b;
+        self.cx.icon(tx + 4.0, y - 3.0, 32.0, I_PIC, F::IconSmall, mix(fill, b.tx2, 0.6));
+        let gw = self.cx.c.width(I_PIC, F::IconSmall);
+        self.cx.c.fill_rr((tx - 1.0, y + 11.0, gw + 2.0, 14.0), 2.0, op(fill));
+        self.cx.icon(tx, y + 2.0, 32.0, I_PIC, F::IconSmall, b.tx2);
+    }
+
+    fn remove_rule_button(&mut self, i: usize, x: f32, y: f32, name: &str) {
         let b = self.cx.c.t.b;
         let ctl = Ctl::AppX(i);
-        let hot = self.cx.hovered(ctl) && !self.cx.ro;
+        let hot = self.cx.hovered(ctl) && !self.cx.read_only;
         if hot {
             self.cx.c.boxed((x, y, 32.0, 32.0), 4.0, mix(b.card, b.tx, 0.06), Some(b.line));
         }
         let iw = self.cx.c.width(I_X, F::IconTiny);
         let ink = match () {
-            _ if self.cx.ro => b.tx3,
+            _ if self.cx.read_only => b.tx3,
             _ if hot => b.tx,
             _ => b.tx2,
         };
         self.cx.icon(x + (32.0 - iw) / 2.0, y, 32.0, I_X, F::IconTiny, ink);
         self.cx.ring((x, y, 32.0, 32.0), 6.0, ctl);
-        self.cx.hit(ctl, (x, y, 32.0, 32.0), 1);
-        self.cx.say(ctl, UIA_ButtonControlTypeId, &format!("Remove {name}"), "Takes this app out of settings.toml.", self.cx.ro, (None, None));
+        self.cx.hit(ctl, (x, y, 32.0, 32.0), IN_COLUMN);
+        self.cx.say(ctl, UIA_ButtonControlTypeId, &format!("Remove {name}"), "Takes this app out of settings.toml.", self.cx.read_only, (None, None));
     }
 
-    /// No rules yet: what a rule does, and where else you can write one.
-    fn apps_empty(&mut self, y: f32) -> f32 {
+    fn no_rules_yet(&mut self, y: f32) -> f32 {
         let b = self.cx.c.t.b;
         let hc = self.cx.c.t.hc;
-        let cx = X0 + self.cw / 2.0;
+        let cx = COLUMN_X + self.column_w / 2.0;
         let tile = if hc { b.card } else { mix(b.card, b.acc_a, 0.09) };
         self.cx.c.boxed((cx - 24.0, y + 28.0, 48.0, 48.0), 12.0, tile, hc.then_some(b.line));
         let gw = self.cx.c.width(I_APPS, F::Icon);
@@ -191,9 +190,7 @@ impl Ctx<'_, '_> {
     }
 }
 
-/// A rule's screen menu, each line with the id it writes: Any screen, the screens plugged in,
-/// remembered ones, then the rule's own id if des-k never saw that screen.
-pub(in crate::settings_page) fn app_screens(v: &crate::ws::views::View, rule: &settings::Rule) -> Vec<(Option<String>, Choice)> {
+pub(in crate::settings_page) fn rule_screen_lines_and_the_id_each_writes(v: &crate::ws::views::View, rule: &settings::Rule) -> Vec<(Option<String>, Choice)> {
     let mut out = vec![(None, Choice::new("Any screen", "Where it opens"))];
     for p in &v.present {
         out.push((Some(p.id.clone()), Choice::new(&p.name, "")));
@@ -207,42 +204,32 @@ pub(in crate::settings_page) fn app_screens(v: &crate::ws::views::View, rule: &s
     out
 }
 
-/// The Add menu's apps: open now, with no rule yet and not left alone.
-pub(in crate::settings_page) fn addable<'a>(w: &'a Win, s: &Settings) -> Vec<&'a crate::apps::Seen> {
-    w.pics.apps.iter().filter(|a| !s.apps.iter().any(|(k, _)| *k == a.key) && !s.alone.contains(&a.key)).collect()
+pub(in crate::settings_page) fn open_apps_without_a_row<'a>(w: &'a Win, s: &Settings) -> Vec<&'a crate::apps::Seen> {
+    w.pics.open_apps.iter().filter(|a| !s.apps.iter().any(|(k, _)| *k == a.key) && !s.alone.contains(&a.key)).collect()
 }
 
-/// A row's workspace menu item, and its value, for an app des-k leaves alone (spec 0041 AC-11).
 pub(in crate::settings_page) const LEAVE_ALONE: &str = "Leave alone";
 const I_ALONE: &str = "\u{ED1A}";
 
-/// The Apps card's rows: each rule in file order, then each app left alone, by key (spec 0041
-/// AC-11). A row's rule is None for an app left alone.
 pub(in crate::settings_page) fn app_rows(s: &Settings) -> Vec<(&String, Option<&settings::Rule>)> {
-    let mut quiet: Vec<&String> = s.alone.iter().collect();
-    quiet.sort();
-    s.apps.iter().map(|(k, r)| (k, Some(r))).chain(quiet.into_iter().map(|k| (k, None))).collect()
+    let mut left_alone_by_key: Vec<&String> = s.alone.iter().collect();
+    left_alone_by_key.sort();
+    s.apps.iter().map(|(k, r)| (k, Some(r))).chain(left_alone_by_key.into_iter().map(|k| (k, None))).collect()
 }
 
-/// How many workspaces a rule's chooser lists: its screen's own count, else the highest any
-/// screen has (spec 0040 AC-11).
-pub(in crate::settings_page) fn rule_count(s: &Settings, rule: &settings::Rule) -> usize {
+pub(in crate::settings_page) fn workspaces_a_rule_lists(s: &Settings, rule: &settings::Rule) -> usize {
     rule.screen.as_deref().map_or(s.most(), |id| s.count_for(id))
 }
 
-/// A rule row's note, if one applies, and whether it is a warning: a rule past the count of the
-/// screen it lands on, or for an unplugged screen, still works; one for a screen des-k never saw
-/// is skipped (spec 0027 AC-7, AC-9; spec 0040 AC-6).
-fn app_note(v: &crate::ws::views::View, s: &Settings, rule: &settings::Rule) -> Option<(String, bool)> {
+fn app_note_and_is_warning(v: &crate::ws::views::View, s: &Settings, rule: &settings::Rule) -> Option<(String, bool)> {
     let k = rule.workspace;
     match rule.screen.as_deref() {
         Some(id) if k >= s.count_for(id) => {
             return Some((format!("Waits: {} has {} workspaces", screen_called(v, s, id), s.count_for(id)), false));
         }
-        // Only plugged in screens: a window opens on one of those.
         None => {
-            let short: Vec<String> = v.present.iter().filter(|p| k >= s.count_for(&p.id)).map(|p| p.name.clone()).collect();
-            return (!short.is_empty()).then(|| (format!("Waits on {}: fewer workspaces", short.join(", ")), false));
+            let plugged_in_screens_short_of_it: Vec<String> = v.present.iter().filter(|p| k >= s.count_for(&p.id)).map(|p| p.name.clone()).collect();
+            return (!plugged_in_screens_short_of_it.is_empty()).then(|| (format!("Waits on {}: fewer workspaces", plugged_in_screens_short_of_it.join(", ")), false));
         }
         Some(_) => {}
     }
@@ -254,15 +241,13 @@ fn app_note(v: &crate::ws::views::View, s: &Settings, rule: &settings::Rule) -> 
     }
 }
 
-/// What a change to an app's rule writes, its key as the file spells it (AC-14): Add one
-/// inline table, a menu that rule's one key, Any screen takes `screen` out, remove the rule.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum AppChange {
-    Add(usize, Option<String>), // the workspace (0 based) and screen id where its window is
+    Add(usize, Option<String>),
     Ws(usize),
-    Screen(Option<String>), // None: Any screen
+    Screen(Option<String>),
     Remove,
-    Alone, // `"alone"` in place of the rule (spec 0041 AC-11)
+    LeaveAlone,
 }
 
 pub(crate) fn app_edit(key: &str, change: AppChange) -> Edit {
@@ -281,32 +266,29 @@ pub(crate) fn app_edit(key: &str, change: AppChange) -> Edit {
         AppChange::Screen(Some(id)) => Edit::At(path(Some("screen")), id.into()),
         AppChange::Screen(None) => Edit::Remove(path(Some("screen"))),
         AppChange::Remove => Edit::Remove(path(None)),
-        AppChange::Alone => Edit::At(path(None), "alone".into()),
+        AppChange::LeaveAlone => Edit::At(path(None), "alone".into()),
     }
 }
 
-/// What choosing line `i` of an open Apps menu writes, if it changes anything.
 pub(in crate::settings_page) fn app_choice(w: &Win, s: &Settings, from: Ctl, i: usize) -> Option<Edit> {
     match from {
         Ctl::AppAdd => {
-            let a = *addable(w, s).get(i)?;
+            let a = *open_apps_without_a_row(w, s).get(i)?;
             let screen = w.pics.view.present.iter().find(|p| p.device == a.device).map(|p| p.id.clone());
             Some(app_edit(&a.key, AppChange::Add(a.ws, screen)))
         }
-        // The workspaces, then Leave alone; a workspace on a row left alone writes a rule with no
-        // screen (spec 0041 AC-11).
         Ctl::AppWs(r) => {
             let (key, rule) = *app_rows(s).get(r)?;
             let key = settings::edit::app_key_in_file(key);
             match rule {
-                Some(rule) if i == rule_count(s, rule) => Some(app_edit(&key, AppChange::Alone)),
-                Some(rule) => (i != rule.workspace && i < rule_count(s, rule)).then(|| app_edit(&key, AppChange::Ws(i))),
+                Some(rule) if i == workspaces_a_rule_lists(s, rule) => Some(app_edit(&key, AppChange::LeaveAlone)),
+                Some(rule) => (i != rule.workspace && i < workspaces_a_rule_lists(s, rule)).then(|| app_edit(&key, AppChange::Ws(i))),
                 None => (i < s.most()).then(|| app_edit(&key, AppChange::Add(i, None))),
             }
         }
         Ctl::AppScreen(r) => {
             let (key, rule) = app_rows(s).get(r).and_then(|&(k, r)| Some((k, r?)))?;
-            let id = app_screens(&w.pics.view, rule).into_iter().nth(i)?.0;
+            let id = rule_screen_lines_and_the_id_each_writes(&w.pics.view, rule).into_iter().nth(i)?.0;
             (id != rule.screen).then(|| app_edit(&settings::edit::app_key_in_file(key), AppChange::Screen(id)))
         }
         _ => None,

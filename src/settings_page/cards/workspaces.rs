@@ -1,30 +1,24 @@
-// The Workspaces card: the count per screen and its tiles (spec 0012).
 use super::*;
 use super::screens::{Removal, row_id, tile_rows};
 
 impl Ctx<'_, '_> {
-    // ---- Workspaces ----
-
-    /// One tile row per screen, plugged in then not, each with its own + and × (spec 0040 AC-8),
-    /// and the shared count's stepper once a screen can differ from it (AC-10).
     pub(super) fn workspaces(&mut self, y: f32) -> f32 {
         let mut h = self.screens_art(y);
         let w = self.w;
-        let (shared, d, ro) = (self.s.shared_count, DEFAULTS.shared_count, self.cx.ro);
-        let split = self.split();
+        let (shared, d, ro) = (self.s.shared_count, DEFAULTS.shared_count, self.cx.read_only);
+        let split = self.a_screen_can_have_its_own_count();
         let rows = tile_rows(w);
-        // Pointing at the last tile only offers the picker; the removal preview waits for the ×.
-        let row_rm = (0..rows).find(|&r| self.cx.hovered(Ctl::TileRemove(r)) || self.cx.focused(Ctl::Tiles(r))).filter(|&r| !ro && self.row_count(r) > 2);
+        let row_previewing_its_removal = (0..rows).find(|&r| self.cx.hovered(Ctl::TileRemove(r)) || self.cx.focused(Ctl::Tiles(r))).filter(|&r| !ro && self.row_count(r) > 2);
         let stepper = [Ctl::Minus("workspaces"), Ctl::Stepper("workspaces")];
         let lowering = !ro && split && shared > 2 && stepper.iter().any(|&c| self.cx.hovered(c) || self.cx.focused(c));
         let resetting = !ro && shared > d && (self.cx.hovered(Ctl::Reset("workspaces")) || self.cx.focused(Ctl::Reset("workspaces")));
-        let what = row_rm.map(Removal::Row).or(lowering.then_some(Removal::Lower)).or(resetting.then_some(Removal::Reset));
+        let what = row_previewing_its_removal.map(Removal::LastOfRow).or(lowering.then_some(Removal::SharedMinus)).or(resetting.then_some(Removal::SharedReset));
         let gone = |c: &Self, r: usize| -> Vec<usize> {
             let Some(id) = row_id(w, r) else { return vec![] };
             match what {
-                Some(Removal::Row(x)) if x == r => vec![c.s.count_for(&id) - 1],
-                Some(Removal::Lower) if c.s.follows_shared(&id) => vec![shared - 1],
-                Some(Removal::Reset) if c.s.follows_shared(&id) => (d..shared).collect(),
+                Some(Removal::LastOfRow(x)) if x == r => vec![c.s.count_for(&id) - 1],
+                Some(Removal::SharedMinus) if c.s.follows_shared(&id) => vec![shared - 1],
+                Some(Removal::SharedReset) if c.s.follows_shared(&id) => (d..shared).collect(),
                 _ => vec![],
             }
         };
@@ -41,13 +35,13 @@ impl Ctx<'_, '_> {
             h += self.away_row(y + h, i, away, &g);
         }
         self.sep(y + h);
-        let note = what.map(|k| self.removal(k));
+        let note = what.map(|k| self.what_a_removal_moves(k));
         let mut cap = if split {
             vec![t(format!("{shared} on every screen without its own count, 2 to 9."))]
         } else {
             vec![t(format!("{shared} workspaces, 2 to 9. + adds one; point at the last tile, and its × removes it."))]
         };
-        cap.extend(self.default_pieces("workspaces", false));
+        cap.extend(self.default_and_reset("workspaces", false));
         let words = step_words(shared as i64, "");
         let size = if split { (self.cx.stepper_w(&shared.to_string()), 32.0) } else { (0.0, 0.0) };
         if split {
@@ -58,7 +52,7 @@ impl Ctx<'_, '_> {
         if note.is_some() {
             let b = self.cx.c.t.b;
             let tint = if self.cx.c.t.hc { b.card } else { mix(b.card, b.acc_a, 0.06) };
-            self.cx.c.fill_rr((X0 + 1.0, y + h + 1.0, self.cw - 2.0, hh - 1.0), 0.0, op(tint));
+            self.cx.c.fill_rr((COLUMN_X + 1.0, y + h + 1.0, self.column_w - 2.0, hh - 1.0), 0.0, op(tint));
         }
         h += self.row(y + h, "Workspaces per screen", &cap, size, |c, x, y| {
             if split {
@@ -77,7 +71,6 @@ impl Ctx<'_, '_> {
         (self.cx.c.width(&(k + 1).to_string(), F::SmallBold) + 10.0).max(20.0)
     }
 
-    /// Workspace `k`'s chip, as the overview draws a shown workspace's: its color, its number.
     pub(in crate::settings_page) fn ws_chip(&self, x: f32, y: f32, k: usize) {
         let b = self.cx.c.t.b;
         let (w, color) = (self.ws_chip_w(k), b.ws[k.min(8)]);
@@ -88,9 +81,7 @@ impl Ctx<'_, '_> {
     }
 }
 
-/// Workspace `k` as a rule for `screen` (None: any) shows it: that screen's name for it, else
-/// every screen's, else "Workspace N" in grey (true).
-pub(in crate::settings_page) fn ws_label(s: &Settings, screen: Option<&str>, k: usize) -> (String, bool) {
+pub(in crate::settings_page) fn ws_label_and_is_grey(s: &Settings, screen: Option<&str>, k: usize) -> (String, bool) {
     let name = match screen {
         Some(id) => s.ws_name(id, k).map(String::from),
         None => s.names.get(k).filter(|n| !n.is_empty() && k < s.most()).cloned(),

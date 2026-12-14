@@ -1,10 +1,5 @@
-// Windows' own touchpad gestures and touchpad.txt (spec 0011, 0011-first-run-setup): whether
-// Windows' three and four finger gestures all read off in the registry (des-k acts on a
-// gesture only then), your saved values, and the state and actions the welcome screen
-// (src/welcome.rs) shows. des-k cannot switch Windows' gestures live, so you set them in
-// Settings and des-k follows what the registry says.
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use windows::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR},
     System::{
@@ -14,10 +9,8 @@ use windows::Win32::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad");
-/// The values Settings writes for three and four finger gestures, with their "Nothing" numbers,
-/// from the check step (not documented by Microsoft). A missing value counts as on.
-const VALUES: [(&str, u32); 13] = [
+const PRECISION_TOUCHPAD_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad");
+const VALUES_OFF_AT: [(&str, u32); 13] = [
     ("ThreeFingerTapEnabled", 0),
     ("CustomThreeFingerTap", 0),
     ("ThreeFingerUp", 0),
@@ -32,20 +25,15 @@ const VALUES: [(&str, u32); 13] = [
     ("FourFingerLeft", 0),
     ("FourFingerRight", 0),
 ];
-/// The welcome screen's rows: each Settings control and the values it sets, as indexes into
-/// VALUES. Checked control by control in Settings on 2026-11-01 (build step 5, Q1): no
-/// change touched values of two rows.
 pub const ROWS: [(&str, &[usize]); 4] = [
     ("3-finger swipes", &[2, 3, 4, 5, 6]),
     ("3-finger taps", &[0, 1]),
     ("4-finger swipes", &[9, 10, 11, 12]),
     ("4-finger taps", &[7, 8]),
 ];
-/// The largest number touchpad.txt may hold, so a planted file can write nothing odd.
-const MAX: u32 = 0xffff;
+const LARGEST_SAVED_VALUE: u32 = 0xffff;
 const SETTINGS_PAGE: &str = "ms-settings:devices-touchpad";
 
-/// One row as the registry has it now.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Row {
     Nothing,
@@ -53,7 +41,6 @@ pub enum Row {
     CantRead,
 }
 
-/// One row after "Give gestures back": how many of its values were written.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Wrote {
     All,
@@ -61,137 +48,136 @@ pub enum Wrote {
     NotOne,
 }
 
-/// What "Give gestures back" did. Shown from this, not from a registry read: the registry
-/// now holds your values, but Windows keeps its gestures off until you sign in again.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct GaveBack {
-    pub wrote: [Wrote; 4], // per row of ROWS
-    pub cleared: bool,     // touchpad.txt forgot your values
+    pub wrote_per_row: [Wrote; 4],
+    pub forgot_saved_values: bool,
 }
 
 impl GaveBack {
-    /// A write failed, so your values stay saved and the screen offers to try again.
-    pub fn failed(&self) -> bool {
-        self.wrote.iter().any(|w| *w != Wrote::All)
+    pub fn some_write_failed(&self) -> bool {
+        self.wrote_per_row.iter().any(|wrote| *wrote != Wrote::All)
     }
 }
 
-/// What the welcome screen shows, read fresh.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct State {
-    pub pad: bool,     // a precision touchpad is there
-    pub enabled: bool, // `[touchpad] enabled`
+    pub touchpad_present: bool,
+    pub reading_enabled: bool,
     pub rows: [Row; 4],
-    pub off: bool,   // windows_off(): des-k runs the gestures
-    pub saved: bool, // touchpad.txt holds your values
+    pub windows_gestures_off: bool,
+    pub values_saved: bool,
 }
 
-/// One registry value as read.
 #[derive(Clone, PartialEq, Debug)]
 enum Read {
     Dword(u32),
     Missing,
-    Other(String), // another type, or a read error: why, worded after the value's name
+    Unusable(String),
 }
 
-/// Each value as you had it: a number, or None when it did not exist.
-type Saved = [Option<u32>; 13];
+type SavedValues = [Option<u32>; 13];
 
-/// What touchpad.txt holds.
 #[derive(Default, PartialEq, Debug)]
-struct File {
-    saved: Option<Saved>, // all 13 or none, so des-k never writes back half of your settings
-    restored: Option<u64>,
+struct TouchpadFile {
+    saved: Option<SavedValues>,
+    written_back_at_logon: Option<u64>,
 }
 
-// touchpad.txt is read, changed and written whole; Ctrl+C and the panic hook write back
-// from other threads.
-static LOCK: Mutex<()> = Mutex::new(());
+struct FailedWrite {
+    index: usize,
+    name_and_why: String,
+}
 
-fn read(name: &str) -> Read {
+static TOUCHPAD_TXT: Mutex<()> = Mutex::new(());
+
+fn lock_touchpad_txt() -> MutexGuard<'static, ()> {
+    TOUCHPAD_TXT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_value(name: &str) -> Read {
     let (mut kind, mut data, mut size) = (REG_VALUE_TYPE::default(), 0u32, 4u32);
-    let e = unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, &HSTRING::from(name), RRF_RT_ANY, Some(&mut kind), Some((&mut data as *mut u32).cast()), Some(&mut size)) };
-    match e {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    let error = unsafe { RegGetValueW(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, &HSTRING::from(name), RRF_RT_ANY, Some(&mut kind), Some((&mut data as *mut u32).cast()), Some(&mut size)) };
+    match error {
         ERROR_SUCCESS if kind == REG_DWORD && size == 4 => Read::Dword(data),
         ERROR_FILE_NOT_FOUND => Read::Missing,
-        ERROR_SUCCESS => Read::Other("is not a number".into()),
-        e => Read::Other(format!("cannot be read ({})", why(e))),
+        ERROR_SUCCESS => Read::Unusable("is not a number".into()),
+        error => Read::Unusable(format!("cannot be read ({})", error_text(error))),
     }
 }
 
-/// Writes one value back, or deletes it when you had none.
-fn write(name: &str, v: Option<u32>) -> Result<(), String> {
+fn write_or_delete(name: &str, value: Option<u32>) -> Result<(), String> {
     let name = HSTRING::from(name);
-    let e = unsafe {
-        match v {
-            Some(v) => RegSetKeyValueW(HKEY_CURRENT_USER, KEY, &name, REG_DWORD.0, Some((&v as *const u32).cast()), 4),
-            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, &name),
-        }
+    let error = match value {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+        Some(value) => unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, &name, REG_DWORD.0, Some((&value as *const u32).cast()), 4) },
+        // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+        None => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PRECISION_TOUCHPAD_KEY, &name) },
     };
-    match e {
+    let deleting = value.is_none();
+    match error {
         ERROR_SUCCESS => Ok(()),
-        ERROR_FILE_NOT_FOUND if v.is_none() => Ok(()), // already gone
-        e => Err(why(e)),
+        ERROR_FILE_NOT_FOUND if deleting => Ok(()),
+        error => Err(error_text(error)),
     }
 }
 
-/// Writes all 13; a failure is named and the rest still run. Returns the failures: the
-/// value's index in VALUES, and its name and why.
-fn write_all(values: [Option<u32>; 13]) -> Vec<(usize, String)> {
-    let each = VALUES.iter().zip(values).enumerate();
-    each.filter_map(|(i, ((name, _), v))| write(name, v).err().map(|e| (i, format!("{name} ({e})")))).collect()
+fn write_all(values: SavedValues) -> Vec<FailedWrite> {
+    VALUES_OFF_AT
+        .iter()
+        .zip(values)
+        .enumerate()
+        .filter_map(|(index, ((name, _), value))| write_or_delete(name, value).err().map(|why| FailedWrite { index, name_and_why: format!("{name} ({why})") }))
+        .collect()
 }
 
-fn names(failed: &[(usize, String)]) -> String {
-    failed.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ")
+fn names_of(failed: &[FailedWrite]) -> String {
+    failed.iter().map(|failure| failure.name_and_why.as_str()).collect::<Vec<_>>().join(", ")
 }
 
-fn why(e: WIN32_ERROR) -> String {
-    windows::core::Error::from(e.to_hresult()).message()
+fn error_text(error: WIN32_ERROR) -> String {
+    windows::core::Error::from(error.to_hresult()).message()
 }
 
-/// This Windows sign in's logon time: tells a later start in the same sign in, when Windows
-/// still has its gestures off live, from one after a sign in, when Windows read them again.
-fn logon_time() -> Result<u64, String> {
-    let (mut buf, mut size) = (PWSTR::null(), 0u32);
-    unsafe { WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION, WTSSessionInfo, &mut buf, &mut size) }.map_err(|e| e.message())?;
-    let t = match size as usize >= size_of::<WTSINFOW>() {
-        true => unsafe { buf.0.cast::<WTSINFOW>().read_unaligned() }.LogonTime,
-        false => 0,
-    };
-    unsafe { WTSFreeMemory(buf.0.cast()) };
-    u64::try_from(t).ok().filter(|t| *t > 0).ok_or_else(|| "Windows gave none".into())
+fn this_sign_ins_logon_time() -> Result<u64, String> {
+    let (mut info, mut size) = (PWSTR::null(), 0u32);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#owned-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION, WTSSessionInfo, &mut info, &mut size) }.map_err(|error| error.message())?;
+    let whole_info_written = size as usize >= size_of::<WTSINFOW>();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
+    let logon_time = if whole_info_written { unsafe { info.0.cast::<WTSINFOW>().read_unaligned() }.LogonTime } else { 0 };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#owned-handles
+    unsafe { WTSFreeMemory(info.0.cast()) };
+    u64::try_from(logon_time).ok().filter(|time| *time > 0).ok_or_else(|| "Windows gave none".into())
 }
 
 fn reads() -> [Read; 13] {
-    VALUES.map(|(name, _)| read(name))
+    VALUES_OFF_AT.map(|(name, _)| read_value(name))
 }
 
-/// Ok when every one of the 13 reads off; else the first that does not, worded for the log.
-/// A read error counts as not off: acting while Windows acts too would do each gesture twice.
 pub fn windows_off() -> Result<(), String> {
     first_not_off(&reads())
 }
 
 fn first_not_off(reads: &[Read; 13]) -> Result<(), String> {
-    for ((name, off), r) in VALUES.iter().zip(reads) {
-        match r {
-            Read::Dword(v) if v == off => {}
+    for ((name, off_at), read) in VALUES_OFF_AT.iter().zip(reads) {
+        match read {
+            Read::Dword(value) if value == off_at => {}
             Read::Dword(_) => return Err(format!("{name} is on")),
             Read::Missing => return Err(format!("{name} is missing (Windows may have renamed it)")),
-            Read::Other(why) => return Err(format!("{name} {why}")),
+            Read::Unusable(why) => return Err(format!("{name} {why}")),
         }
     }
     Ok(())
 }
 
-/// Each row: Nothing when every value in it reads off, Can't read when any read fails or has
-/// another type, else Still on (an absent value is on).
 fn rows(reads: &[Read; 13]) -> [Row; 4] {
     ROWS.map(|(_, values)| {
-        if values.iter().any(|i| matches!(reads[*i], Read::Other(_))) {
+        if values.iter().any(|&index| matches!(reads[index], Read::Unusable(_))) {
             Row::CantRead
-        } else if values.iter().all(|i| reads[*i] == Read::Dword(VALUES[*i].1)) {
+        } else if values.iter().all(|&index| reads[index] == Read::Dword(VALUES_OFF_AT[index].1)) {
             Row::Nothing
         } else {
             Row::StillOn
@@ -199,217 +185,203 @@ fn rows(reads: &[Read; 13]) -> [Row; 4] {
     })
 }
 
-/// Each row's share of the writes that worked, from the failed values' indexes.
-fn wrote(failed: &[usize]) -> [Wrote; 4] {
-    ROWS.map(|(_, values)| match values.iter().filter(|i| failed.contains(i)).count() {
+fn rows_written(failed_indexes: &[usize]) -> [Wrote; 4] {
+    ROWS.map(|(_, values)| match values.iter().filter(|index| failed_indexes.contains(index)).count() {
         0 => Wrote::All,
-        n if n == values.len() => Wrote::NotOne,
+        failed if failed == values.len() => Wrote::NotOne,
         _ => Wrote::Part,
     })
 }
 
-/// Your values as they are now, to save; a value des-k could not write back stops the save.
-fn to_saved(reads: &[Read; 13]) -> Result<Saved, String> {
+fn values_to_save(reads: &[Read; 13]) -> Result<SavedValues, String> {
     let mut saved = [None; 13];
-    for (((name, _), r), s) in VALUES.iter().zip(reads).zip(&mut saved) {
-        *s = match r {
-            Read::Dword(v) if *v <= MAX => Some(*v),
-            Read::Dword(v) => return Err(format!("{name} is {v:#x}, more than des-k saves")),
+    for (((name, _), read), slot) in VALUES_OFF_AT.iter().zip(reads).zip(&mut saved) {
+        *slot = match read {
+            Read::Dword(value) if *value <= LARGEST_SAVED_VALUE => Some(*value),
+            Read::Dword(value) => return Err(format!("{name} is {value:#x}, more than des-k saves")),
             Read::Missing => None,
-            Read::Other(why) => return Err(format!("{name} {why}")),
+            Read::Unusable(why) => return Err(format!("{name} {why}")),
         };
     }
     Ok(saved)
 }
 
-/// Whether the registry holds exactly your saved values, absent ones included.
-fn equals_saved(reads: &[Read; 13], saved: &Saved) -> bool {
-    reads.iter().zip(saved).all(|(r, s)| match (r, s) {
-        (Read::Dword(v), Some(n)) => v == n,
+fn holds_exactly(reads: &[Read; 13], saved: &SavedValues) -> bool {
+    reads.iter().zip(saved).all(|(read, saved)| match (read, saved) {
+        (Read::Dword(value), Some(saved)) => value == saved,
         (Read::Missing, None) => true,
         _ => false,
     })
 }
 
-fn parse(text: &str) -> (File, Vec<String>) {
+fn parse(text: &str) -> (TouchpadFile, Vec<String>) {
     let mut warn = vec![];
     let mut saved: [Option<Option<u32>>; 13] = [None; 13];
-    let mut named = false; // any of the 13 names seen, good or bad
-    let mut restored = None;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Some((k, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+    let mut any_value_named = false;
+    let mut written_back_at_logon = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Some((key, value)) = line.split_once('=').map(|(key, value)| (key.trim(), value.trim())) else {
             warn.push(format!("skipped \"{line}\": not name=value"));
             continue;
         };
-        if k == "restored" {
-            match v.parse::<u64>() {
-                Ok(t) if restored.is_none() => restored = Some(t),
+        if key == "restored" {
+            match value.parse::<u64>() {
+                Ok(time) if written_back_at_logon.is_none() => written_back_at_logon = Some(time),
                 Ok(_) => warn.push(format!("skipped \"{line}\": restored twice")),
                 Err(_) => warn.push(format!("skipped \"{line}\": not a number")),
             }
             continue;
         }
-        let Some(i) = VALUES.iter().position(|(name, _)| *name == k) else {
+        let Some(index) = VALUES_OFF_AT.iter().position(|(name, _)| *name == key) else {
             warn.push(format!("skipped \"{line}\": not a gesture value des-k knows"));
             continue;
         };
-        named = true;
-        let value = if v == "absent" { Some(None) } else { v.parse::<u32>().ok().filter(|n| *n <= MAX).map(Some) };
-        match (value, saved[i]) {
-            (_, Some(_)) => warn.push(format!("skipped \"{line}\": {k} twice")),
-            (Some(value), None) => saved[i] = Some(value),
-            (None, None) => warn.push(format!("skipped \"{line}\": not absent or a number from 0 to {MAX}")),
+        any_value_named = true;
+        let read = if value == "absent" { Some(None) } else { value.parse::<u32>().ok().filter(|number| *number <= LARGEST_SAVED_VALUE).map(Some) };
+        match (read, saved[index]) {
+            (_, Some(_)) => warn.push(format!("skipped \"{line}\": {key} twice")),
+            (Some(read), None) => saved[index] = Some(read),
+            (None, None) => warn.push(format!("skipped \"{line}\": not absent or a number from 0 to {LARGEST_SAVED_VALUE}")),
         }
     }
     let saved = match saved.iter().all(Option::is_some) {
         true => Some(saved.map(Option::unwrap_or_default)),
-        false if named => {
+        false if any_value_named => {
             warn.push("the saved gesture values are incomplete, so none are kept (des-k never writes back half of them)".into());
             None
         }
         false => None,
     };
-    (File { saved, restored }, warn)
+    (TouchpadFile { saved, written_back_at_logon }, warn)
 }
 
-fn format(f: &File) -> String {
-    let mut out = String::new();
-    if let Some(saved) = &f.saved {
-        for ((name, _), v) in VALUES.iter().zip(saved) {
-            match v {
-                Some(v) => out += &format!("{name}={v}\n"),
-                None => out += &format!("{name}=absent\n"),
+fn to_text(file: &TouchpadFile) -> String {
+    let mut text = String::new();
+    if let Some(saved) = &file.saved {
+        for ((name, _), value) in VALUES_OFF_AT.iter().zip(saved) {
+            match value {
+                Some(value) => text += &format!("{name}={value}\n"),
+                None => text += &format!("{name}=absent\n"),
             }
         }
     }
-    if let Some(t) = f.restored {
-        out += &format!("restored={t}\n");
+    if let Some(time) = file.written_back_at_logon {
+        text += &format!("restored={time}\n");
     }
-    out
+    text
 }
 
-fn path() -> PathBuf {
+fn touchpad_txt() -> PathBuf {
     crate::ws::store::data_dir().join("touchpad.txt")
 }
 
-/// None: no touchpad.txt yet, the first start.
-fn load() -> Option<File> {
-    match std::fs::read_to_string(path()) {
+fn load_unless_first_start() -> Option<TouchpadFile> {
+    match std::fs::read_to_string(touchpad_txt()) {
         Ok(text) => {
-            let (f, warn) = parse(&text);
-            for w in warn {
-                warn!("touchpad.txt: {w}");
+            let (file, warn) = parse(&text);
+            for line in warn {
+                warn!("touchpad.txt: {line}");
             }
-            Some(f)
+            Some(file)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            // Not a first start: the box would open at every start otherwise.
-            warn!("touchpad.txt: cannot read it ({e}), so no saved values");
-            Some(File::default())
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            warn!("touchpad.txt: cannot read it ({error}), so no saved values");
+            Some(TouchpadFile::default())
         }
     }
 }
 
-/// A hard kill mid write must never lose your saved values.
-fn save(f: &File) -> bool {
-    let tmp = crate::ws::store::data_dir().join("touchpad.tmp");
-    match crate::ws::store::write_new(&tmp, &format(f)).and_then(|()| std::fs::rename(&tmp, path())) {
+fn save_by_replacing(file: &TouchpadFile) -> bool {
+    let temporary = crate::ws::store::data_dir().join("touchpad.tmp");
+    match crate::ws::store::write_new(&temporary, &to_text(file)).and_then(|()| std::fs::rename(&temporary, touchpad_txt())) {
         Ok(()) => true,
-        Err(e) => {
-            warn!("touchpad.txt: cannot write it: {e}");
+        Err(error) => {
+            warn!("touchpad.txt: cannot write it: {error}");
             false
         }
     }
 }
 
-/// Main thread, before the touchpad thread starts: logs the setup state. The first run opens
-/// from `first_run_seen` now, not from a missing touchpad.txt (spec 0017 AC-9).
 pub fn start() {
-    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut file = load();
-    if let Some(f) = &mut file {
-        after_write_back(f);
+    let _held = lock_touchpad_txt();
+    let mut file = load_unless_first_start();
+    if let Some(file) = &mut file {
+        set_off_again_if_written_back_this_sign_in(file);
     }
-    let off = windows_off();
-    if !crate::settings::get().touchpad_enabled && off.is_ok() {
+    let windows_gestures = windows_off();
+    if !crate::settings::get().touchpad_enabled && windows_gestures.is_ok() {
         warn!(
             "touchpad reading is off in settings.toml, but Windows' three and four finger gestures are set to Nothing, so they do nothing; set them back in Settings, Touchpad"
         );
     }
-    let gestures = match &off {
+    let gestures = match &windows_gestures {
         Ok(()) => "Windows' gestures all off".to_string(),
         Err(why) => format!("Windows' gestures on ({why})"),
     };
     let saved = match &file {
         None => "no touchpad.txt yet (first start)",
-        Some(File { saved: Some(_), .. }) => "your values saved",
+        Some(TouchpadFile { saved: Some(_), .. }) => "your values saved",
         Some(_) => "no values saved",
     };
     info!("touchpad setup: {gestures}, {saved}");
 }
 
-/// An exit wrote your values back (the `restored` line). If that was earlier in this sign in,
-/// Windows still has its gestures off live, so the registry is set off again to match it.
-fn after_write_back(f: &mut File) {
-    let Some(t) = f.restored.take() else { return };
-    save(f);
-    let Some(saved) = &f.saved else { return };
-    match logon_time() {
-        Ok(now) if now == t && equals_saved(&reads(), saved) => {
-            if crate::settings::get().touchpad_enabled {
-                warn!(
-                    "Quit wrote your Windows gestures back earlier in this sign in; setting them off again. If you changed them in Settings since, every gesture now acts twice; press Give gestures back."
-                );
-                let failed = write_all(VALUES.map(|(_, off)| Some(off)));
-                if !failed.is_empty() {
-                    warn!("touchpad setup: could not set {} off again", names(&failed));
-                }
-            } else {
-                error!("Windows' gestures come back at your next sign in; until then three and four finger gestures do nothing");
-            }
-        }
-        Ok(_) => {} // you signed in since, or changed them yourself
-        Err(e) => warn!("touchpad setup: cannot read this sign in's logon time ({e}), so the earlier write back is left as it is"),
+fn set_off_again_unless_reading_is_off() {
+    if !crate::settings::get().touchpad_enabled {
+        return error!("Windows' gestures come back at your next sign in; until then three and four finger gestures do nothing");
+    }
+    warn!(
+        "Quit wrote your Windows gestures back earlier in this sign in; setting them off again. If you changed them in Settings since, every gesture now acts twice; press Give gestures back."
+    );
+    let failed = write_all(VALUES_OFF_AT.map(|(_, off_at)| Some(off_at)));
+    if !failed.is_empty() {
+        warn!("touchpad setup: could not set {} off again", names_of(&failed));
     }
 }
 
-/// Quit, `--quit`, a panic and Ctrl+C (never a sign out, shutdown or hard kill): hands Windows
-/// your gestures back from your next sign in. Only while they still read off: if you changed
-/// one in Settings since, your settings are left alone.
+fn set_off_again_if_written_back_this_sign_in(file: &mut TouchpadFile) {
+    let Some(written_back_at_logon) = file.written_back_at_logon.take() else { return };
+    save_by_replacing(file);
+    let Some(saved) = &file.saved else { return };
+    match this_sign_ins_logon_time() {
+        Ok(now) if now == written_back_at_logon && holds_exactly(&reads(), saved) => set_off_again_unless_reading_is_off(),
+        Ok(_signed_in_since_or_changed_by_you) => {}
+        Err(error) => warn!("touchpad setup: cannot read this sign in's logon time ({error}), so the earlier write back is left as it is"),
+    }
+}
+
 pub fn write_back() {
-    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut f) = load() else { return };
-    let Some(saved) = f.saved else { return };
+    let _held = lock_touchpad_txt();
+    let Some(mut file) = load_unless_first_start() else { return };
+    let Some(saved) = file.saved else { return };
     if let Err(why) = windows_off() {
         info!("touchpad setup: nothing written back, Windows' gestures are not all off ({why})");
         return;
     }
-    let t = match logon_time() {
-        Ok(t) => t,
-        Err(e) => return error!("touchpad setup: nothing written back, cannot read this sign in's logon time ({e})"),
+    let logon_time = match this_sign_ins_logon_time() {
+        Ok(time) => time,
+        Err(error) => return error!("touchpad setup: nothing written back, cannot read this sign in's logon time ({error})"),
     };
-    // First, so a crash partway leaves a line the next start can act on.
-    f.restored = Some(t);
-    if !save(&f) {
+    file.written_back_at_logon = Some(logon_time);
+    if !save_by_replacing(&file) {
         return error!("touchpad setup: nothing written back, since touchpad.txt could not record it");
     }
     match write_all(saved).as_slice() {
         [] => info!("touchpad setup: wrote your Windows gesture values back; Windows uses them from your next sign in"),
-        failed => error!("touchpad setup: could not write back {}", names(failed)),
+        failed => error!("touchpad setup: could not write back {}", names_of(failed)),
     }
 }
 
-/// For the welcome screen, read fresh each time it refreshes.
 pub fn state() -> State {
     let reads = reads();
-    let saved = LOCK.lock().map(|_| load()).unwrap_or_default().is_some_and(|f| f.saved.is_some());
+    let values_saved = TOUCHPAD_TXT.lock().map(|_| load_unless_first_start()).unwrap_or_default().is_some_and(|file| file.saved.is_some());
     State {
-        pad: crate::touchpad::present(),
-        enabled: crate::settings::get().touchpad_enabled,
+        touchpad_present: crate::touchpad::present(),
+        reading_enabled: crate::settings::get().touchpad_enabled,
         rows: rows(&reads),
-        off: first_not_off(&reads).is_ok(),
-        saved,
+        windows_gestures_off: first_not_off(&reads).is_ok(),
+        values_saved,
     }
 }
 
@@ -417,49 +389,49 @@ pub fn open_settings() {
     crate::tray::open(Path::new(SETTINGS_PAGE));
 }
 
-/// Set up in, or Open, Windows Settings: saves your values the first time, then opens Settings at Touchpad.
-pub fn use_gestures() {
-    {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut f = load().unwrap_or_default();
-        let reads = reads();
-        if f.saved.is_none() && first_not_off(&reads).is_err() {
-            match to_saved(&reads) {
-                Ok(s) => {
-                    f.saved = Some(s);
-                    info!("touchpad setup: your Windows gesture values saved");
-                }
-                Err(why) => warn!("touchpad setup: your Windows gesture values not saved, {why}"),
+fn save_your_values_the_first_time() {
+    let _held = lock_touchpad_txt();
+    let mut file = load_unless_first_start().unwrap_or_default();
+    let reads = reads();
+    if file.saved.is_none() && first_not_off(&reads).is_err() {
+        match values_to_save(&reads) {
+            Ok(values) => {
+                file.saved = Some(values);
+                info!("touchpad setup: your Windows gesture values saved");
             }
+            Err(why) => warn!("touchpad setup: your Windows gesture values not saved, {why}"),
         }
-        save(&f); // also when nothing changed: the screen never opens on its own again
     }
-    crate::tray::open(Path::new(SETTINGS_PAGE));
+    save_by_replacing(&file);
 }
 
-/// "Give gestures back to Windows": writes your saved values back (Windows uses them from your
-/// next sign in) and forgets them only if every write worked. Then opens Settings at Touchpad.
-/// None when there was nothing saved to give back.
-pub fn give_back() -> Option<GaveBack> {
-    let done = {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut f = load().unwrap_or_default();
-        let saved = f.saved?;
-        let failed = write_all(saved);
-        let wrote = wrote(&failed.iter().map(|(i, _)| *i).collect::<Vec<_>>());
-        let cleared = if failed.is_empty() {
-            f.saved = None;
-            f.restored = None;
-            info!("touchpad setup: gave Windows its gestures back, from your next sign in");
-            save(&f)
-        } else {
-            error!("touchpad setup: could not give back {}, your values stay saved", names(&failed));
-            false
-        };
-        GaveBack { wrote, cleared }
-    };
+pub fn use_gestures() {
+    save_your_values_the_first_time();
     open_settings();
-    Some(done)
+}
+
+fn write_saved_values_back() -> Option<GaveBack> {
+    let _held = lock_touchpad_txt();
+    let mut file = load_unless_first_start().unwrap_or_default();
+    let saved = file.saved?;
+    let failed = write_all(saved);
+    let wrote_per_row = rows_written(&failed.iter().map(|failure| failure.index).collect::<Vec<_>>());
+    let forgot_saved_values = if failed.is_empty() {
+        file.saved = None;
+        file.written_back_at_logon = None;
+        info!("touchpad setup: gave Windows its gestures back, from your next sign in");
+        save_by_replacing(&file)
+    } else {
+        error!("touchpad setup: could not give back {}, your values stay saved", names_of(&failed));
+        false
+    };
+    Some(GaveBack { wrote_per_row, forgot_saved_values })
+}
+
+pub fn give_back() -> Option<GaveBack> {
+    let gave_back = write_saved_values_back()?;
+    open_settings();
+    Some(gave_back)
 }
 
 #[cfg(test)]
@@ -467,133 +439,126 @@ mod tests {
     use super::*;
 
     const ALL_OFF: [u32; 13] = [0, 0, 0, 0, 0, 0, 0xffff, 0, 0, 0, 0, 0, 0];
+    const THREE_FINGER_TAP_ENABLED: usize = 0;
+    const CUSTOM_THREE_FINGER_TAP: usize = 1;
+    const THREE_FINGER_UP: usize = 2;
+    const THREE_FINGER_SLIDE_ENABLED: usize = 6;
+    const FOUR_FINGER_TAP_ENABLED: usize = 7;
+    const FOUR_FINGER_UP: usize = 9;
+    const FOUR_FINGER_LEFT: usize = 11;
+    const FOUR_FINGER_RIGHT: usize = 12;
 
     fn off_reads() -> [Read; 13] {
         ALL_OFF.map(Read::Dword)
     }
 
-    // The gate: des-k acts only when Windows does nothing, or one gesture does two things.
     #[test]
-    fn only_all_thirteen_off_is_off() {
+    fn only_all_thirteen_off_is_off_or_one_gesture_would_do_two_things() {
         assert_eq!(first_not_off(&off_reads()), Ok(()));
-        let mut r = off_reads();
-        r[11] = Read::Dword(0xffff); // FourFingerLeft set to a custom shortcut
-        assert_eq!(first_not_off(&r), Err("FourFingerLeft is on".into()));
-        // ThreeFingerSlideEnabled is off at 0xffff, not 0.
-        let mut r = off_reads();
-        r[6] = Read::Dword(0);
-        assert!(first_not_off(&r).is_err());
+        let mut reads = off_reads();
+        reads[FOUR_FINGER_LEFT] = Read::Dword(0xffff);
+        assert_eq!(first_not_off(&reads), Err("FourFingerLeft is on".into()));
+        let mut slide_at_zero_is_on = off_reads();
+        slide_at_zero_is_on[THREE_FINGER_SLIDE_ENABLED] = Read::Dword(0);
+        assert!(first_not_off(&slide_at_zero_is_on).is_err());
     }
 
-    // Absent is Windows' default, which is on; a read error must not let des-k act.
     #[test]
-    fn missing_or_unreadable_is_not_off() {
-        let mut r = off_reads();
-        r[0] = Read::Missing;
-        assert_eq!(first_not_off(&r), Err("ThreeFingerTapEnabled is missing (Windows may have renamed it)".into()));
-        let mut r = off_reads();
-        r[12] = Read::Other("is not a number".into());
-        assert_eq!(first_not_off(&r), Err("FourFingerRight is not a number".into()));
+    fn a_missing_or_unreadable_value_is_not_off_since_absent_is_windows_default_and_that_is_on() {
+        let mut reads = off_reads();
+        reads[THREE_FINGER_TAP_ENABLED] = Read::Missing;
+        assert_eq!(first_not_off(&reads), Err("ThreeFingerTapEnabled is missing (Windows may have renamed it)".into()));
+        let mut reads = off_reads();
+        reads[FOUR_FINGER_RIGHT] = Read::Unusable("is not a number".into());
+        assert_eq!(first_not_off(&reads), Err("FourFingerRight is not a number".into()));
     }
 
-    // What Use saves must be exactly what give back writes, absent ones included.
     #[test]
-    fn saved_values_round_trip_through_the_file() {
+    fn saved_values_round_trip_through_the_file_so_give_back_writes_exactly_what_use_saved() {
         let saved = [None, None, None, None, None, None, None, None, None, Some(2), Some(3), Some(0xffff), Some(0xffff)];
-        let f = File { saved: Some(saved), restored: Some(133_000_000_000_000_000) };
-        assert_eq!(parse(&format(&f)), (f, vec![]));
-        assert_eq!(parse(""), (File::default(), vec![]));
+        let file = TouchpadFile { saved: Some(saved), written_back_at_logon: Some(133_000_000_000_000_000) };
+        assert_eq!(parse(&to_text(&file)), (file, vec![]));
+        assert_eq!(parse(""), (TouchpadFile::default(), vec![]));
     }
 
-    // Writing back half of your settings would leave Windows in a state you never set.
     #[test]
-    fn one_bad_or_missing_saved_line_drops_them_all() {
-        let full = format(&File { saved: Some([Some(1); 13]), restored: None });
+    fn one_bad_or_missing_saved_line_drops_them_all_so_half_your_settings_are_never_written_back() {
+        let full = to_text(&TouchpadFile { saved: Some([Some(1); 13]), written_back_at_logon: None });
         for bad in ["FourFingerUp=1\n", "FourFingerUp=65536\n", "FourFingerUp=-1\n", "FourFingerUp=on\n"] {
             let text = full.replace("FourFingerUp=1\n", if bad == "FourFingerUp=1\n" { "" } else { bad });
-            let (f, warn) = parse(&text);
-            assert_eq!(f.saved, None, "{bad}");
+            let (file, warn) = parse(&text);
+            assert_eq!(file.saved, None, "{bad}");
             assert!(warn.last().unwrap().contains("none are kept"), "{bad}");
         }
     }
 
-    // The same sign in rewrite sets gestures off again only over exactly what Quit wrote: any
-    // other value means you changed them in Settings, and des-k must leave that alone.
     #[test]
-    fn only_the_values_quit_wrote_count_as_unchanged() {
+    fn only_the_values_quit_wrote_count_as_unchanged_so_a_change_you_made_in_settings_is_left_alone() {
         let saved = [None, None, None, None, None, None, None, None, None, Some(2), Some(3), Some(0xffff), Some(0xffff)];
-        let mut r = saved.map(|v| v.map_or(Read::Missing, Read::Dword));
-        assert!(equals_saved(&r, &saved));
-        r[0] = Read::Dword(0); // you set the three finger tap to Nothing since
-        assert!(!equals_saved(&r, &saved));
-        let mut r = saved.map(|v| v.map_or(Read::Missing, Read::Dword));
-        r[9] = Read::Missing;
-        assert!(!equals_saved(&r, &saved));
-        r[9] = Read::Other("cannot be read (denied)".into());
-        assert!(!equals_saved(&r, &saved));
+        let mut reads = saved.map(|value| value.map_or(Read::Missing, Read::Dword));
+        assert!(holds_exactly(&reads, &saved));
+        reads[THREE_FINGER_TAP_ENABLED] = Read::Dword(0);
+        assert!(!holds_exactly(&reads, &saved));
+        let mut reads = saved.map(|value| value.map_or(Read::Missing, Read::Dword));
+        reads[FOUR_FINGER_UP] = Read::Missing;
+        assert!(!holds_exactly(&reads, &saved));
+        reads[FOUR_FINGER_UP] = Read::Unusable("cannot be read (denied)".into());
+        assert!(!holds_exactly(&reads, &saved));
     }
 
-    // A planted line naming another value must never reach the registry.
     #[test]
-    fn unknown_names_and_bad_lines_are_skipped() {
-        let mut text = format(&File { saved: Some([None; 13]), restored: None });
+    fn unknown_names_and_bad_lines_are_skipped_so_a_planted_line_never_reaches_the_registry() {
+        let mut text = to_text(&TouchpadFile { saved: Some([None; 13]), written_back_at_logon: None });
         text += "Shell=cmd.exe\nnonsense\nrestored=soon\n";
-        let (f, warn) = parse(&text);
-        assert_eq!(f.saved, Some([None; 13]));
-        assert_eq!(f.restored, None);
+        let (file, warn) = parse(&text);
+        assert_eq!(file.saved, Some([None; 13]));
+        assert_eq!(file.written_back_at_logon, None);
         assert_eq!(warn.len(), 3);
     }
 
-    // Each value belongs to exactly one row, or a row could read Nothing while Windows still
-    // runs a gesture that only that value controls (Q1, 2026-11-01).
     #[test]
-    fn every_value_is_in_exactly_one_row() {
+    fn every_value_is_in_exactly_one_row_so_no_row_reads_nothing_while_windows_still_runs_its_gesture() {
         let mut seen = [0; 13];
         for (_, values) in ROWS {
-            for i in values {
-                seen[*i] += 1;
+            for &index in values {
+                seen[index] += 1;
             }
         }
         assert_eq!(seen, [1; 13]);
     }
 
-    // A row says Nothing only when Windows does nothing for that control; a value des-k cannot
-    // read must never look like Nothing, and an absent one is Windows' default, which is on.
     #[test]
-    fn a_row_is_nothing_only_when_all_its_values_read_off() {
+    fn a_row_is_nothing_only_when_all_its_values_read_off_so_an_unreadable_one_never_looks_like_nothing() {
         assert_eq!(rows(&off_reads()), [Row::Nothing; 4]);
-        let mut r = off_reads();
-        r[6] = Read::Dword(0); // ThreeFingerSlideEnabled: off is 0xffff
-        r[7] = Read::Missing; // FourFingerTapEnabled
-        r[12] = Read::Other("cannot be read (denied)".into());
-        assert_eq!(rows(&r), [Row::StillOn, Row::Nothing, Row::CantRead, Row::StillOn]);
-        // Can't read wins over Still on in the same row.
-        r[9] = Read::Dword(2);
-        assert_eq!(rows(&r)[2], Row::CantRead);
+        let mut reads = off_reads();
+        reads[THREE_FINGER_SLIDE_ENABLED] = Read::Dword(0);
+        reads[FOUR_FINGER_TAP_ENABLED] = Read::Missing;
+        reads[FOUR_FINGER_RIGHT] = Read::Unusable("cannot be read (denied)".into());
+        assert_eq!(rows(&reads), [Row::StillOn, Row::Nothing, Row::CantRead, Row::StillOn]);
+        reads[FOUR_FINGER_UP] = Read::Dword(2);
+        let four_finger_swipes_with_one_on_and_one_unreadable = rows(&reads)[2];
+        assert_eq!(four_finger_swipes_with_one_on_and_one_unreadable, Row::CantRead);
     }
 
-    // After a give back the rows say what was written, row by row, so you can tell which
-    // gestures come back at your next sign in.
     #[test]
-    fn written_rows_follow_the_failed_values() {
-        assert_eq!(wrote(&[]), [Wrote::All; 4]);
-        assert_eq!(wrote(&[2, 0, 1]), [Wrote::Part, Wrote::NotOne, Wrote::All, Wrote::All]);
+    fn written_rows_follow_the_failed_values_so_you_see_which_gestures_come_back_at_sign_in() {
+        assert_eq!(rows_written(&[]), [Wrote::All; 4]);
+        assert_eq!(rows_written(&[THREE_FINGER_UP, THREE_FINGER_TAP_ENABLED, CUSTOM_THREE_FINGER_TAP]), [Wrote::Part, Wrote::NotOne, Wrote::All, Wrote::All]);
         let every: Vec<usize> = (0..13).collect();
-        assert_eq!(wrote(&every), [Wrote::NotOne; 4]);
-        assert!(!GaveBack { wrote: [Wrote::All; 4], cleared: false }.failed());
-        assert!(GaveBack { wrote: [Wrote::All, Wrote::Part, Wrote::All, Wrote::All], cleared: false }.failed());
+        assert_eq!(rows_written(&every), [Wrote::NotOne; 4]);
+        assert!(!GaveBack { wrote_per_row: [Wrote::All; 4], forgot_saved_values: false }.some_write_failed());
+        assert!(GaveBack { wrote_per_row: [Wrote::All, Wrote::Part, Wrote::All, Wrote::All], forgot_saved_values: false }.some_write_failed());
     }
 
-    // Only a value des-k can write back as it was is saved.
     #[test]
-    fn a_value_des_k_cannot_write_back_stops_the_save() {
-        let mut r = off_reads();
-        r[0] = Read::Missing;
-        assert_eq!(to_saved(&r).unwrap()[0], None);
-        r[1] = Read::Dword(0x1_0000);
-        assert!(to_saved(&r).is_err());
-        let mut r = off_reads();
-        r[2] = Read::Other("cannot be read (denied)".into());
-        assert!(to_saved(&r).is_err());
+    fn a_value_des_k_cannot_write_back_as_it_was_stops_the_save() {
+        let mut reads = off_reads();
+        reads[THREE_FINGER_TAP_ENABLED] = Read::Missing;
+        assert_eq!(values_to_save(&reads).unwrap()[THREE_FINGER_TAP_ENABLED], None);
+        reads[CUSTOM_THREE_FINGER_TAP] = Read::Dword(0x1_0000);
+        assert!(values_to_save(&reads).is_err());
+        let mut reads = off_reads();
+        reads[THREE_FINGER_UP] = Read::Unusable("cannot be read (denied)".into());
+        assert!(values_to_save(&reads).is_err());
     }
 }

@@ -1,65 +1,69 @@
-// What each window behind the icons paints: its picture, a crossfade's two, and the dim
-// layer over them.
 use super::*;
 
-/// What a window paints: its picture, over the one it fades from.
 #[derive(Clone)]
 pub(super) struct Paint {
-    pub(super) pic: Rc<Dib>,
-    pub(super) from: Option<Rc<Dib>>, // a crossfade under way: drawn first, `pic` over it at `alpha`
-    pub(super) alpha: u8,
+    pub(super) picture: Rc<Dib>,
+    pub(super) crossfading_from: Option<Rc<Dib>>,
+    pub(super) picture_alpha: u8,
 }
 
 thread_local! {
-    // What each window paints, by hwnd; read by its wndproc on this thread.
-    pub(super) static PAINTS: RefCell<HashMap<isize, Paint>> = RefCell::new(HashMap::new());
-    pub(super) static DIM: Cell<u8> = const { Cell::new(0) };
-    static BLACK: Option<Dib> = Dib::new(&Picture { w: 1, h: 1, px: vec![0xFF00_0000] });
+    pub(super) static PAINTS_BY_WINDOW: RefCell<HashMap<isize, Paint>> = RefCell::new(HashMap::new());
+    pub(super) static DIM_PERCENT: Cell<u8> = const { Cell::new(0) };
+    static BLACK_PIXEL: Option<Dib> = Dib::new(&Picture { w: 1, h: 1, px: vec![0xFF00_0000] });
 }
 
-/// The dim layer's constant alpha: `round(dim × 255 / 100)` (AC-18).
-pub(crate) fn dim_alpha(dim: u8) -> u8 {
-    ((dim as u32 * 255 + 50) / 100).min(255) as u8
+pub(crate) fn dim_alpha(dim_percent: u8) -> u8 {
+    ((dim_percent as u32 * 255 + 50) / 100).min(255) as u8
 }
 
-/// `src` stretched over `w` by `h` at `dc`'s top left, at `alpha` (255: a plain copy).
-fn blend(dc: HDC, src: &Dib, (w, h): (i32, i32), alpha: u8) {
-    unsafe {
-        if alpha == 255 && (src.w, src.h) == (w, h) {
-            let _ = BitBlt(dc, 0, 0, w, h, Some(src.dc), 0, 0, SRCCOPY);
-        } else {
-            let f = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, ..Default::default() };
-            let _ = AlphaBlend(dc, 0, 0, w, h, src.dc, 0, 0, src.w, src.h, f);
-        }
+fn draw_stretched(dc: HDC, picture: &Dib, (width, height): (i32, i32), alpha: u8) {
+    if alpha == 255 && (picture.width, picture.height) == (width, height) {
+        // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+        unsafe { let _ = BitBlt(dc, 0, 0, width, height, Some(picture.dc), 0, 0, SRCCOPY); }
+        return;
+    }
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, ..Default::default() };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { let _ = AlphaBlend(dc, 0, 0, width, height, picture.dc, 0, 0, picture.width, picture.height, blend); }
+}
+
+fn lay_the_dim_over(dc: HDC, size: (i32, i32)) {
+    let dim_percent = DIM_PERCENT.get();
+    if dim_percent > 0 {
+        BLACK_PIXEL.with(|black| black.as_ref().map(|black| draw_stretched(dc, black, size, dim_alpha(dim_percent))));
     }
 }
 
-pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            if let Some(p) = PAINTS.with_borrow(|m| m.get(&(hwnd.0 as isize)).cloned()) {
-                let size = (p.pic.w, p.pic.h);
-                match &p.from {
-                    Some(from) => {
-                        blend(dc, from, size, 255);
-                        blend(dc, &p.pic, size, p.alpha);
-                    }
-                    None => blend(dc, &p.pic, size, 255),
-                }
-                // Black over all of it, bars included; the pictures themselves stay undimmed,
-                // so a dim change never decodes (AC-18).
-                let dim = DIM.get();
-                if dim > 0 {
-                    BLACK.with(|b| b.as_ref().map(|b| blend(dc, b, size, dim_alpha(dim))));
-                }
+fn paint(hwnd: HWND) {
+    let mut paint_struct = PAINTSTRUCT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { BeginPaint(hwnd, &mut paint_struct) };
+    if let Some(paint) = PAINTS_BY_WINDOW.with_borrow(|paints| paints.get(&(hwnd.0 as isize)).cloned()) {
+        let size = (paint.picture.width, paint.picture.height);
+        match &paint.crossfading_from {
+            Some(from) => {
+                draw_stretched(dc, from, size, 255);
+                draw_stretched(dc, &paint.picture, size, paint.picture_alpha);
             }
-            let _ = EndPaint(hwnd, &ps);
+            None => draw_stretched(dc, &paint.picture, size, 255),
+        }
+        lay_the_dim_over(dc, size);
+    }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { let _ = EndPaint(hwnd, &paint_struct); }
+}
+
+// why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
+pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_PAINT => {
+            paint(hwnd);
             LRESULT(0)
-        },
+        }
         WM_ERASEBKGND => LRESULT(1),
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
