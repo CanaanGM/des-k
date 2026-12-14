@@ -372,6 +372,9 @@ fn message_loop(timers: &mut Timers) {
         if ws::pause::paused() && DROPPED_WHILE_PAUSED.contains(&msg.message) {
             continue;
         }
+        if overview_took_the_switch(&msg) {
+            continue;
+        }
         if CLOSE_FINDER_AND_OVERVIEW.contains(&msg.message) {
             finder::close(true);
             overview::close(true);
@@ -385,6 +388,14 @@ fn message_loop(timers: &mut Timers) {
         }
         handle(&msg, timers);
         backdrop_check(&mut backdrop_inputs);
+    }
+}
+
+fn overview_took_the_switch(msg: &MSG) -> bool {
+    match msg.message {
+        WM_APP if msg.hwnd.is_invalid() => overview::step_workspace(msg.wParam.0 as isize),
+        keys::WM_JUMP => overview::show_workspace(msg.wParam.0),
+        _ => false,
     }
 }
 

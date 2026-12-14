@@ -5,6 +5,10 @@ What changed in each release, newest first. Downloads are on
 
 ## Unreleased
 
+- **The overview stays open while you look around.** A click on a workspace tile, a digit,
+  Win+1 … Win+9, your switch keys, or a touchpad switch now switches that screen and keeps the
+  overview open, so you see that workspace's windows below. A double click on a tile takes you
+  there and closes it, and so do Win+Tab and Esc. A click on a window still takes you to it.
 - **Setup runs from Git Bash.** Started from a terminal that puts Git's Unix tools first on the
   path, such as Git Bash, the setup refused with "The admin prompt was answered by a different
   account", even for the right account. It now installs. Another account answering the admin

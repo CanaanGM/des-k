@@ -1,8 +1,8 @@
 use std::time::Duration;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_DELETE, VK_DOWN, VK_END,
-    VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_UP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, FLASHW_ALL, FLASHWINFO, FlashWindowEx, SetCursorPos, SetForegroundWindow,
@@ -40,6 +40,25 @@ pub fn press(keys: &[VIRTUAL_KEY]) {
 pub fn put_mouse_at(x: i32, y: i32) {
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     let _ = unsafe { SetCursorPos(x, y) };
+}
+
+fn left_button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+}
+
+fn clicks_at(point: POINT, clicks: usize) {
+    put_mouse_at(point.x, point.y);
+    let one_click = [left_button(MOUSEEVENTF_LEFTDOWN), left_button(MOUSEEVENTF_LEFTUP)];
+    send(&one_click.repeat(clicks));
+    std::thread::sleep(SETTLE_AFTER_KEYS);
+}
+
+pub fn click_at(point: POINT) {
+    clicks_at(point, 1);
+}
+
+pub fn double_click_at(point: POINT) {
+    clicks_at(point, 2);
 }
 
 pub fn put_mouse_on_primary_screen() {

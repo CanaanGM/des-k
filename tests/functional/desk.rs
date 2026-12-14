@@ -3,9 +3,8 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::look;
+use crate::look::{self, INDICATOR_CLASS};
 
-const INDICATOR_CLASS: &str = "des-k-indicator";
 const READY_LINE: &str = "des-k running:";
 const STOPPED_LINE: &str = "des-k stopped, all windows shown";
 const STARTS_WITHIN: Duration = Duration::from_secs(20);

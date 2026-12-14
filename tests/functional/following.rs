@@ -1,8 +1,8 @@
 use crate::shortcuts::jump;
 use crate::helper::Helper;
+use crate::look::INDICATOR_CLASS;
 use crate::{ACTS_WITHIN, COOLDOWNS_PASSED, FOCUS_HOLDS_FOR, NOTHING_HAPPENS_FOR, desk_with_two_windows, helper, input, look};
 
-const INDICATOR_CLASS: &str = "des-k-indicator";
 
 #[test]
 #[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]

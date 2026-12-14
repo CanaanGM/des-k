@@ -1,6 +1,8 @@
+use windows::Win32::Foundation::HWND;
+
 use crate::desk::{Desk, Opening};
 use crate::shortcuts::{ENTER, ESCAPE, FINDER, NEXT, OVERVIEW, digit, jump};
-use crate::{ACTS_WITHIN, NOTHING_HAPPENS_FOR, desk_with_two_windows, helper, input, look};
+use crate::{ACTS_WITHIN, NOTHING_HAPPENS_FOR, desk_with_two_windows, helper, input, look, screen_reader};
 
 const FINDER_CLASS: &str = "des-k-finder";
 const OVERVIEW_CLASS: &str = "des-k-overview";
@@ -69,17 +71,59 @@ fn the_overview_opens_on_win_tab_and_escape_closes_it_where_you_were() {
     look::stays("the helper windows stay shown", NOTHING_HAPPENS_FOR, || helper.all_shown());
 }
 
-#[test]
-#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
-fn a_number_in_the_overview_switches_to_that_workspace() {
-    let (_desk, helper) = desk_with_two_windows("overview_number", "");
-
+fn open_the_overview() -> HWND {
     input::press_and_let_des_k_take_focus(&OVERVIEW);
     look::eventually("the overview to open", ACTS_WITHIN, overview_shown);
     look::eventually("the overview to have the keyboard", ACTS_WITHIN, || has_the_keyboard(OVERVIEW_CLASS));
-    input::press(&[digit(3)]);
+    look::shown_window_of_class(OVERVIEW_CLASS).expect("the overview is open")
+}
 
-    look::eventually("the overview closed on workspace 3, the helper windows hidden", ACTS_WITHIN, || !overview_shown() && helper.all_hidden());
+fn the_overview_stays_open_with_no_indicator_on(what: &str) {
+    look::stays(&format!("the overview stays open with no indicator over it on {what}"), NOTHING_HAPPENS_FOR, || overview_shown() && look::shown_window_of_class(look::INDICATOR_CLASS).is_none());
+}
+
+fn you_stay_where_you_switched_with_focus_off_the_hidden_windows(helper: &helper::Helper) {
+    look::stays("the helper windows stay hidden and none of them has the keyboard", NOTHING_HAPPENS_FOR, || helper.all_hidden() && !helper.windows.contains(&look::foreground()));
+}
+
+#[test]
+#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
+fn numbers_and_switch_keys_in_the_overview_switch_and_keep_it_open_until_win_tab() {
+    let (_desk, helper) = desk_with_two_windows("overview_keys", "");
+    open_the_overview();
+
+    input::press(&[digit(3)]);
+    look::eventually("the number 3 hides the helper windows", ACTS_WITHIN, || helper.all_hidden());
+    the_overview_stays_open_with_no_indicator_on("a number");
+    input::press(&jump(1));
+    look::eventually("Win+1 shows the helper windows again", ACTS_WITHIN, || helper.all_shown());
+    the_overview_stays_open_with_no_indicator_on("Win+1");
+    input::press(&NEXT);
+    look::eventually("the next key hides the helper windows", ACTS_WITHIN, || helper.all_hidden());
+    the_overview_stays_open_with_no_indicator_on("the next key");
+
+    input::press_and_let_des_k_take_focus(&OVERVIEW);
+    look::eventually("Win+Tab closes the overview", ACTS_WITHIN, || !overview_shown());
+    you_stay_where_you_switched_with_focus_off_the_hidden_windows(&helper);
+}
+
+#[test]
+#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
+fn a_tile_click_shows_that_workspace_and_a_double_click_goes_there() {
+    let (_desk, helper) = desk_with_two_windows("overview_tiles", "");
+    let tiles = screen_reader::workspace_tile_centers(open_the_overview());
+    assert_eq!(tiles.len(), 4, "the overview shows one tile per workspace");
+
+    input::click_at(tiles[2]);
+    look::eventually("a click on tile 3 hides the helper windows", ACTS_WITHIN, || helper.all_hidden());
+    the_overview_stays_open_with_no_indicator_on("a tile click");
+    input::click_at(tiles[0]);
+    look::eventually("a click on tile 1 shows the helper windows again", ACTS_WITHIN, || helper.all_shown());
+    the_overview_stays_open_with_no_indicator_on("a tile click");
+
+    input::double_click_at(tiles[1]);
+    look::eventually("a double click on tile 2 closes the overview", ACTS_WITHIN, || !overview_shown());
+    you_stay_where_you_switched_with_focus_off_the_hidden_windows(&helper);
 }
 
 #[test]

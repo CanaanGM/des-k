@@ -7,6 +7,7 @@ mod layout;
 mod look;
 mod moving;
 mod pause;
+mod screen_reader;
 mod settings_file;
 mod shortcuts;
 mod switching;

@@ -30,11 +30,14 @@ mod anim;
 mod drag;
 mod draw;
 mod layout;
+mod switching;
 
 use anim::{Leaving, animation_tick, fade_in_step, leave};
-use drag::{Drag, Stage, aim_rects, cancel_drag, capture_lost, close_button_wndproc, drag_move, hover_changed, on_middle_click, on_press, on_release, track_hover};
+use drag::{Drag, Stage, aim_rects, cancel_drag, capture_lost, close_button_wndproc, drag_move, hover_changed, on_double_click, on_middle_click, on_press, on_release, track_hover};
 use draw::{Marks, paint, paint_close_button};
 use layout::{Screen, bar_words, grow, nearest, tab_step, top_left, window_words};
+pub use switching::{show_workspace, step_workspace};
+use switching::{show_and_close, show_and_stay_open};
 
 const CLASS: PCWSTR = w!("des-k-overview");
 const CLOSE_CLASS: PCWSTR = w!("des-k-overview-close");
@@ -263,7 +266,7 @@ fn register_classes(instance: windows::Win32::Foundation::HMODULE) -> Option<()>
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.ok()?;
     // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
-    unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: CLASS, hCursor: cursor, ..Default::default() }) };
+    unsafe { RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: CLASS, hCursor: cursor, ..Default::default() }) };
     // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
     unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(close_button_wndproc), hInstance: instance.into(), lpszClassName: CLOSE_CLASS, hCursor: cursor, ..Default::default() }) };
     CLASSES_REGISTERED.set(true);
@@ -511,8 +514,12 @@ pub fn took_key(message: &MSG) -> bool {
             }
         }
         _ => match key.0 {
-            0x31..=0x39 => show_workspace_by_digit((key.0 - 0x31) as usize),
-            numpad if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&numpad) => show_workspace_by_digit((numpad - VK_NUMPAD1.0) as usize),
+            0x31..=0x39 => {
+                show_workspace((key.0 - 0x31) as usize);
+            }
+            numpad if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&numpad) => {
+                show_workspace((numpad - VK_NUMPAD1.0) as usize);
+            }
             _ => return false,
         },
     }
@@ -591,26 +598,6 @@ fn tab_on_this_screen(by: isize) {
     }
 }
 
-fn show_workspace_by_digit(i: usize) {
-    let target = SESSION.with_borrow(|session| {
-        let session = session.as_ref()?;
-        let screen = session.screens.get(session.selected.screen)?;
-        Some((screen.device.clone(), screen.shown))
-    });
-    if let Some((device, shown)) = target
-        && i < ws::views::count(&device)
-    {
-        close_then_show(&device, shown, i);
-    }
-}
-
-fn close_then_show(device: &str, shown: usize, i: usize) {
-    close(true);
-    if i != shown {
-        ws::switch::show_workspace(device, i);
-    }
-}
-
 fn go_to_window(window: HWND) {
     match ws::moves::go_to(window) {
         Ok(()) => {
@@ -625,7 +612,10 @@ fn go_to_window(window: HWND) {
 }
 
 fn rebuild() {
-    let mut places = ws::views::windows();
+    rebuild_from(ws::views::windows());
+}
+
+fn rebuild_from(mut places: Vec<ws::views::Place>) {
     let wanted = ws::focus::wanted();
     let (popups, old) = SESSION.with_borrow_mut(|session| {
         let Some(session) = session.as_mut() else { return (Vec::new(), None) };
@@ -909,6 +899,10 @@ unsafe extern "system" fn wndproc(popup: HWND, message: u32, wparam: WPARAM, lpa
         }
         WM_LBUTTONUP => {
             on_release(popup, client_point(lparam));
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            on_double_click(popup, client_point(lparam));
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
