@@ -380,6 +380,7 @@ fn follow_the_theme(h: HWND) {
 
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 pub(super) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::uia::let_go_when_gone(h, m, wp);
     match m {
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return LRESULT(1),

@@ -650,6 +650,7 @@ fn follow_the_dpi(dpi: u32, suggested: RECT) {
 
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::uia::let_go_when_gone(hwnd, msg, wp);
     match msg {
         WM_PAINT => {
             paint(hwnd);
