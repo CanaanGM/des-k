@@ -883,6 +883,7 @@ fn focus_left_the_overview(wparam: WPARAM, lparam: LPARAM) -> bool {
 
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 unsafe extern "system" fn wndproc(popup: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::uia::let_go_when_gone(popup, message, wparam);
     match message {
         WM_PAINT => {
             paint(popup);
