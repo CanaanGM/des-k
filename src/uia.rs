@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -9,7 +11,7 @@ use windows::Win32::{
     },
     UI::{
         Accessibility::*,
-        WindowsAndMessaging::{CHILDID_SELF, DefWindowProcW, OBJID_CLIENT, WM_GETOBJECT},
+        WindowsAndMessaging::{CHILDID_SELF, DefWindowProcW, OBJID_CLIENT, WM_GETOBJECT, WM_NCDESTROY, WM_SHOWWINDOW},
     },
 };
 use windows::core::{BOOL, BSTR, Error, HRESULT, HSTRING, IUnknown, IUnknownImpl, Interface, Result, implement};
@@ -97,13 +99,39 @@ pub(crate) fn notify(h: HWND, text: &str, who: &str, queue: bool) {
     }
 }
 
+thread_local! {
+    static ANSWER_OF_WINDOW: RefCell<HashMap<isize, IRawElementProviderSimple>> = RefCell::default();
+}
+
+fn answer_of(h: HWND, provider: impl FnOnce() -> IRawElementProviderSimple) -> IRawElementProviderSimple {
+    ANSWER_OF_WINDOW.with_borrow_mut(|answers| answers.entry(h.0 as isize).or_insert_with(provider).clone())
+}
+
+pub(crate) fn let_go(h: HWND) {
+    let Some(answer) = ANSWER_OF_WINDOW.with_borrow_mut(|answers| answers.remove(&(h.0 as isize))) else { return };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
+    if let Err(e) = unsafe { UiaDisconnectProvider(&answer) } {
+        warn!("narrator: a closed window's answer was not let go ({e})");
+    }
+}
+
+fn hides_or_closes(msg: u32, wp: WPARAM) -> bool {
+    msg == WM_NCDESTROY || (msg == WM_SHOWWINDOW && wp.0 == 0)
+}
+
+pub(crate) fn let_go_when_gone(h: HWND, msg: u32, wp: WPARAM) {
+    if hides_or_closes(msg, wp) {
+        let_go(h);
+    }
+}
+
 fn answer_with(h: HWND, wp: WPARAM, lp: LPARAM, provider: impl FnOnce() -> IRawElementProviderSimple) -> LRESULT {
     if lp.0 as i32 != UiaRootObjectId {
         // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
         return unsafe { DefWindowProcW(h, WM_GETOBJECT, wp, lp) };
     }
     // why unsafe: https://canaangm.github.io/des-k/code.html#com
-    unsafe { UiaReturnRawElementProvider(h, wp, lp, &provider()) }
+    unsafe { UiaReturnRawElementProvider(h, wp, lp, &answer_of(h, provider)) }
 }
 
 pub(crate) fn answer(h: HWND, wp: WPARAM, lp: LPARAM, text: String) -> LRESULT {
@@ -447,5 +475,47 @@ pub(crate) fn name_control(h: HWND, name: &str) {
     });
     if let Err(e) = named {
         warn!("narrator: could not name the text box \"{name}\" ({e})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(raw: isize) -> HWND {
+        HWND(raw as *mut _)
+    }
+
+    fn fresh(raw: isize) -> IRawElementProviderSimple {
+        Text { hwnd: window(raw), name: format!("window {raw}") }.into()
+    }
+
+    #[test]
+    fn a_window_hands_out_one_answer_until_it_lets_go_so_clients_never_pile_up_answers() {
+        let first = answer_of(window(0x10), || fresh(0x10));
+        let again = answer_of(window(0x10), || fresh(0x10));
+        assert_eq!(first.as_raw(), again.as_raw(), "a second question gets the same answer");
+        let_go(window(0x10));
+        let after = answer_of(window(0x10), || fresh(0x10));
+        assert_ne!(first.as_raw(), after.as_raw(), "after letting go, the window answers anew");
+        let_go(window(0x10));
+    }
+
+    #[test]
+    fn each_window_keeps_its_own_answer() {
+        let one = answer_of(window(0x20), || fresh(0x20));
+        let other = answer_of(window(0x30), || fresh(0x30));
+        assert_ne!(one.as_raw(), other.as_raw());
+        let_go(window(0x20));
+        assert_eq!(answer_of(window(0x30), || fresh(0x30)).as_raw(), other.as_raw(), "letting one window go leaves the other's answer");
+        let_go(window(0x30));
+    }
+
+    #[test]
+    fn a_window_lets_go_when_it_hides_or_closes_and_not_when_it_shows() {
+        assert!(hides_or_closes(WM_NCDESTROY, WPARAM(0)));
+        assert!(hides_or_closes(WM_SHOWWINDOW, WPARAM(0)));
+        assert!(!hides_or_closes(WM_SHOWWINDOW, WPARAM(1)));
+        assert!(!hides_or_closes(WM_GETOBJECT, WPARAM(0)));
     }
 }

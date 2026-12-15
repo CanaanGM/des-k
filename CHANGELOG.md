@@ -9,6 +9,10 @@ What changed in each release, newest first. Downloads are on
   Win+1 … Win+9, your switch keys, or a touchpad switch now switches that screen and keeps the
   overview open, so you see that workspace's windows below. A double click on a tile takes you
   there and closes it, and so do Win+Tab and Esc. A click on a window still takes you to it.
+- **No slow memory creep with an accessibility app running.** While a screen reader or another
+  accessibility app listened, des-k kept about 3 KB each time the workspace indicator showed,
+  and never gave it back. Each des-k window now hands out one answer and lets go of it when the
+  window hides or closes.
 - **Setup runs from Git Bash.** Started from a terminal that puts Git's Unix tools first on the
   path, such as Git Bash, the setup refused with "The admin prompt was answered by a different
   account", even for the right account. It now installs. Another account answering the admin

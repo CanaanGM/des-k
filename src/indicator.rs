@@ -496,6 +496,7 @@ fn follow_the_theme(hwnd: HWND) {
 
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::uia::let_go_when_gone(hwnd, msg, wp);
     match msg {
         WM_PAINT => {
             paint(hwnd);
@@ -641,6 +642,7 @@ pub fn show(mon: HMONITOR, card: Card) {
         return warn!("indicator: skipped, a message came back in while the card was painted");
     }
     let _ = NARRATOR_TEXT.with(|narrator| narrator.try_borrow_mut().map(|mut narrator| *narrator = text.clone()));
+    crate::uia::let_go(h);
     let (x, y) = place(work_area(mon), w, ht, pos, scale);
     ui::border(h, theme.b.popup_edge);
     // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
