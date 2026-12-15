@@ -24,10 +24,18 @@ cargo build
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test render -- --ignored   # draws each window's states to PNGs under target/
+cargo test --test functional -- --ignored --test-threads=1   # drives the real des-k on your desktop
 ```
 
 - Only one des-k runs at a time, so quit the installed copy first. Ctrl+C in `cargo run` shows
   every hidden window.
+- The functional tests in `tests/functional` start their own des-k with its own data folder under
+  `target\tmp`, open helper windows, and press real keys. While they run (about a minute and a
+  half), every window on the main screen hides and shows, so leave the keyboard and mouse alone.
+  They refuse to start while another des-k runs. They need one screen; features that need two
+  screens, a touchpad, a sign out or the network are still checked by hand. If you stop a run
+  partway (Ctrl+C, or closing the terminal), its des-k keeps running with your windows hidden:
+  run `des-k --quit` from any copy to show them, then end any `functional-*.exe` left running.
 - A copy started from a normal terminal can't hear keys while an admin window has focus. To test
   that, start `target\debug\des-k.exe` from an admin terminal (never `cargo run` there).
 - Most of des-k can only be checked by hand on real screens. Say in your PR what you tried and

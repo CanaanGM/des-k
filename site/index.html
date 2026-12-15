@@ -532,7 +532,7 @@ footer .footnote:empty { display: none; }
     <h1>Every screen gets its <em>own</em> desktops</h1>
     <p>des-k lets each monitor switch its own workspaces. The other screens stay where they are. This page shows how to install it, use it and remove it.</p>
     <div class="pills"><span class="pill">Runs on <b>Windows 11</b></span><span class="pill">Built with <b>Rust</b></span><span class="pill">Windows stay <b>floating</b></span></div>
-    <p class="meta"><span class="chip sage">Reviewed</span><span>Updated <time datetime="2026-11-28">28 Nov 2026</time></span><span>24 min read</span></p>
+    <p class="meta"><span class="chip sage">Reviewed</span><span>Updated <time datetime="2026-11-28">28 Nov 2026</time></span><span>25 min read</span></p>
   </header>
   <aside class="related" aria-label="Related"><p class="toc-title">Related</p><ul><li><a href="how-it-works.html">How des-k works inside</a></li><li><a href="https://github.com/CanaanGM/des-k">The code on GitHub</a></li><li><a href="https://github.com/CanaanGM/des-k#readme">The README</a></li></ul></aside>
   <main class="sections">
@@ -758,10 +758,11 @@ powershell -ExecutionPolicy Bypass -File install.ps1</code></pre></li>
     <thead><tr><th>Do this</th><th>What happens</th></tr></thead>
     <tbody>
       <tr><td>Click a window</td><td>You go to it, and the overview closes</td></tr>
-      <tr><td>Click a tile</td><td>That screen switches to that workspace</td></tr>
+      <tr><td>Click a tile</td><td>That screen switches to that workspace, and the overview stays open on its windows</td></tr>
+      <tr><td>Double click a tile</td><td>You go to that workspace, and the overview closes</td></tr>
       <tr><td>Drag a window onto a tile</td><td>The window moves to that workspace, on any screen</td></tr>
       <tr><td>Arrow keys or <code>Tab</code>, then <code>Enter</code></td><td>Pick a window with the keyboard and go to it</td></tr>
-      <tr><td>A digit, <code>1</code> … <code>9</code></td><td>Switch the screen under the mouse to that workspace</td></tr>
+      <tr><td>A digit, <code>1</code> … <code>9</code>, <code>Win+1</code> … <code>Win+9</code>, or your switch keys</td><td>Switch the screen under the mouse to that workspace. The overview stays open.</td></tr>
       <tr><td>Click the <strong>X</strong> on a window, middle click it, or <code>Ctrl+W</code></td><td>Close that window. The overview stays open.</td></tr>
       <tr><td><code>Esc</code>, a click on the background, or <code>Win+Tab</code></td><td>Close the overview</td></tr>
     </tbody>
@@ -1044,7 +1045,7 @@ Remove-Item -Recurse "$env:ProgramFiles\des-k"</code></pre></li>
   <div class="table-wrap"><table>
     <thead><tr><th>Windows 11</th><th>Build</th><th>Releases tried on it</th></tr></thead>
     <tbody>
-      <tr><td>25H2</td><td>26200</td><td>0.1.0 to 0.10.1</td></tr>
+      <tr><td>25H2</td><td>26200</td><td>0.1.0 to 0.11.0</td></tr>
     </tbody>
   </table></div>
   <p>Another Windows 11 build may work too. If des-k does not know that hidden part on yours, the tray shows a warning and switching hides nothing, so no window gets lost.</p>

@@ -3,6 +3,17 @@
 What changed in each release, newest first. Downloads are on
 [Releases](https://github.com/CanaanGM/des-k/releases).
 
+## 0.11.0 (2026-12-15)
+
+- **The overview stays open while you look around.** A click on a workspace tile, a digit,
+  Win+1 … Win+9, your switch keys, or a touchpad switch now switches that screen and keeps the
+  overview open, so you see that workspace's windows below. A double click on a tile takes you
+  there and closes it, and so do Win+Tab and Esc. A click on a window still takes you to it.
+- **Setup runs from Git Bash.** Started from a terminal that puts Git's Unix tools first on the
+  path, such as Git Bash, the setup refused with "The admin prompt was answered by a different
+  account", even for the right account. It now installs. Another account answering the admin
+  prompt is still refused.
+
 ## 0.10.1 (2026-12-02)
 
 - **A window stays on one workspace.** A quick Alt+Tab could leave a window showing on two

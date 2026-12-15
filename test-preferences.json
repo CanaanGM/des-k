@@ -1,0 +1,9 @@
+{
+  "tool": "cargo test",
+  "gate": null,
+  "additionalTools": [],
+  "e2eTool": "functional: tests/functional (real des-k.exe on the real desktop), cargo test --test functional -- --ignored --test-threads=1",
+  "testDir": "src/<module>/tests.rs for unit tests, tests/*.rs for guard tests, tests/functional/ for functional tests",
+  "filePattern": "tests.rs",
+  "packageManager": "cargo"
+}

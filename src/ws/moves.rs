@@ -129,7 +129,7 @@ fn unpin_and_claim_sent(state: &mut State, plan: &Send) -> bool {
 
 fn send_and_follow(state: &mut State, plan: &Send) {
     let marked = state.pinned.contains(&plan.raw) || state.away.contains_key(&plan.raw);
-    if switch_to(state, plan.hmonitor, &plan.screen, plan.target, Some(plan.window), Some(plan.window), None) == Switch::Switched {
+    if switch_to(state, plan.hmonitor, &plan.screen, plan.target, Some(plan.window), Some(plan.window), IndicatorShows::Card) == Switch::Switched {
         unpin_and_claim_sent(state, plan);
         info!("{}", plan.line("follow"));
         if marked {
@@ -204,7 +204,7 @@ pub fn go_to(hwnd: HWND) -> Result<(), Miss> {
     let (name, workspace) = match hidden_on(&state, hwnd.0 as isize) {
         Some((name, workspace)) => {
             let Some(hmonitor) = hmonitor_of(&state, &name) else { return Err(Miss::Unplugged) };
-            if switch_to(&mut state, hmonitor, &name, workspace, Some(hwnd), None, None) == Switch::Refused {
+            if switch_to(&mut state, hmonitor, &name, workspace, Some(hwnd), None, IndicatorShows::Card) == Switch::Refused {
                 return Err(Miss::CantMove);
             }
             (name, workspace)
