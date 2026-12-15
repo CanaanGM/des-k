@@ -20,6 +20,9 @@ pub fn run(gesture: usize) {
     };
     keys::let_des_k_move_focus();
     match action {
+        Action::Switch(direction) if overview::is_open() => {
+            overview::step_workspace(direction);
+        }
         Action::Switch(direction) => {
             close_finder_and_overview();
             ws::switch::switch(direction, Source::Pointer);
@@ -32,6 +35,9 @@ pub fn run(gesture: usize) {
         Action::Send(direction, follow) => {
             close_finder_and_overview();
             ws::moves::send(ws::moves::To::Step(direction), follow);
+        }
+        Action::Jump(workspace) if overview::is_open() => {
+            overview::show_workspace(workspace);
         }
         Action::Jump(workspace) => {
             close_finder_and_overview();

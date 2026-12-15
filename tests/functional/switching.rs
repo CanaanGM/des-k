@@ -1,9 +1,9 @@
 use std::time::Duration;
 
+use crate::look::INDICATOR_CLASS;
 use crate::shortcuts::{BACK, NEXT, PREVIOUS, jump};
 use crate::{ACTS_WITHIN, NOTHING_HAPPENS_FOR, desk_with_two_windows, input, look};
 
-const INDICATOR_CLASS: &str = "des-k-indicator";
 
 #[test]
 #[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]

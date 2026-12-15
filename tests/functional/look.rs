@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowW, GetClass
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
 pub const POLL_EVERY: Duration = Duration::from_millis(25);
+pub const INDICATOR_CLASS: &str = "des-k-indicator";
 
 pub fn cloaked(window: HWND) -> u32 {
     let mut value = 0u32;

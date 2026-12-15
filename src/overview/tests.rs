@@ -2,6 +2,7 @@ use super::*;
 use super::drag::{Aim, WindowHome};
 use super::draw::{draw_close_x, paint_screen};
 use super::layout::{Slot, Tile, intersect, place_in, spread, tile_strip};
+use super::switching::focus_back_after_a_switch;
 use crate::ui::{DARK, LIGHT, fonts::Fonts};
 use windows::core::Error;
 
@@ -18,6 +19,21 @@ fn only_access_denied_blames_an_admin_window_so_a_note_never_blames_the_wrong_th
     assert_eq!(Note::CantCloseAdmin.words().line, "Can't close an admin window");
     assert_eq!(Note::CantClose.words().line, "Can't close this window");
     assert!(!Note::DidntClose.words().warns && Note::CantMove.words().warns, "a window coming back is news, not a warning: nothing failed");
+}
+
+fn place(raw: usize, device: &str, on_screen: bool) -> ws::views::Place {
+    ws::views::Place { hwnd: HWND(raw as *mut _), device: device.into(), workspace: 0, on_screen, screen: String::new(), pinned: false, unplugged: false, ws_name: String::new() }
+}
+
+#[test]
+fn closing_after_a_switch_never_gives_focus_to_a_window_the_switch_hid() {
+    let came_from = HWND(0x10 as *mut _);
+    let hid_by_the_switch = [place(0x30, "R", true), place(0x20, "L", true), place(0x10, "L", false)];
+    assert_eq!(focus_back_after_a_switch(&hid_by_the_switch, came_from, "L"), HWND(0x20 as *mut _), "the front window of the workspace now shown there");
+    let other_screen_switched = [place(0x30, "R", true), place(0x10, "L", true)];
+    assert_eq!(focus_back_after_a_switch(&other_screen_switched, came_from, "R"), came_from, "a window still in view keeps focus");
+    let now_empty = [place(0x30, "R", true), place(0x10, "L", false)];
+    assert_eq!(focus_back_after_a_switch(&now_empty, came_from, "L"), HWND::default(), "an empty workspace gives the desktop");
 }
 
 #[test]

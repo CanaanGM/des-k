@@ -70,16 +70,26 @@ fn drag_ghost(source: HWND, scale: f32) -> Option<Ghost> {
     Some(Ghost { popup, size: (w, h), window_size, tile_sized: false, preview: live_preview(popup, source, full, full) })
 }
 
-fn on_click(popup: HWND, point: POINT) {
-    let hit = SESSION.with_borrow(|session| {
+fn hit_on_screen(popup: HWND, point: POINT) -> Option<(String, usize, Hit)> {
+    SESSION.with_borrow(|session| {
         let screen = session.as_ref()?.screens.iter().find(|screen| screen.popup == popup)?;
         Some((screen.device.clone(), screen.shown, screen.hit(point)))
-    });
-    match hit {
-        Some((_, _, Hit::SpreadWindow(window) | Hit::Mini { window, .. })) => go_to_window(window),
-        Some((device, shown, Hit::Tile(i))) => close_then_show(&device, shown, i),
+    })
+}
+
+fn on_click(popup: HWND, point: POINT) {
+    match hit_on_screen(popup, point) {
+        Some((_, _, Hit::SpreadWindow(window))) => go_to_window(window),
+        Some((device, shown, Hit::Tile(i) | Hit::Mini { tile: i, .. })) => show_and_stay_open(&device, shown, i),
         Some((.., Hit::Background)) => close(true),
         None => {}
+    }
+}
+
+pub(super) fn on_double_click(popup: HWND, point: POINT) {
+    match hit_on_screen(popup, point) {
+        Some((device, shown, Hit::Tile(i) | Hit::Mini { tile: i, .. })) => show_and_close(&device, shown, i),
+        _ => on_press(popup, point),
     }
 }
 

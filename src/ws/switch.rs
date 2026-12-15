@@ -58,7 +58,7 @@ pub(crate) fn target(from: Source) -> (HMONITOR, String) {
     pick(from, settings::get().act_on, || focused_screen().map(on), || last().map(on), under_mouse)
 }
 
-pub(super) fn step_target(active: usize, direction: isize, count: usize) -> usize {
+pub fn step_target(active: usize, direction: isize, count: usize) -> usize {
     (active as isize + direction).rem_euclid(count as isize) as usize
 }
 
@@ -73,7 +73,7 @@ pub fn switch(direction: isize, from: Source) {
         indicator::show(hmonitor, card(&state, &name, active, count));
         return;
     }
-    switch_to(&mut state, hmonitor, &name, target, None, None, None);
+    switch_to(&mut state, hmonitor, &name, target, None, None, IndicatorShows::Card);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -111,12 +111,12 @@ pub fn jump(index: usize, from: Source) {
         }
         Jump::Stay => indicator::show(hmonitor, card(&state, &name, active, count)),
         Jump::Back(target) => {
-            if switch_to(&mut state, hmonitor, &name, target, None, None, None) == Switch::Switched {
+            if switch_to(&mut state, hmonitor, &name, target, None, None, IndicatorShows::Card) == Switch::Switched {
                 info!("jump: {name} already on workspace {}, back to {}/{count}", index + 1, target + 1);
             }
         }
         Jump::Go(target) => {
-            switch_to(&mut state, hmonitor, &name, target, None, None, None);
+            switch_to(&mut state, hmonitor, &name, target, None, None, IndicatorShows::Card);
         }
     }
 }
@@ -132,7 +132,7 @@ pub fn back(from: Source) {
         info!("back: {name} has no last workspace");
         return indicator::show(hmonitor, card(&state, &name, active, count));
     };
-    if switch_to(&mut state, hmonitor, &name, target, None, None, None) == Switch::Switched {
+    if switch_to(&mut state, hmonitor, &name, target, None, None, IndicatorShows::Card) == Switch::Switched {
         info!("back: {name} -> workspace {}/{count}", target + 1);
     }
 }
@@ -176,7 +176,7 @@ pub fn follow(hwnd: HWND) {
             let Some(hmonitor) = hmonitor else { return };
             let app = who(hwnd);
             let note = Says::Followed { app: crate::finder::names::app_name(hwnd).unwrap_or_default() };
-            if switch_to(&mut state, hmonitor, &name, workspace, Some(hwnd), None, Some(note)) == Switch::Switched {
+            if switch_to(&mut state, hmonitor, &name, workspace, Some(hwnd), None, IndicatorShows::CardWith(note)) == Switch::Switched {
                 state.monitors.get_mut(&name).expect("switch_to keeps the monitor").last_follow = Some(Instant::now());
                 info!("follow: {name} -> workspace {}/{} for {app}", workspace + 1, settings::get().count_for(&name));
             }
@@ -268,7 +268,13 @@ pub(super) fn shown_after_failed_hide(shell: &Shell, window: HWND) -> bool {
     })
 }
 
-pub(super) fn switch_to(state: &mut State, hmonitor: HMONITOR, name: &str, target: usize, focus: Option<HWND>, keep: Option<HWND>, note: Option<Says>) -> Switch {
+pub(super) enum IndicatorShows {
+    Card,
+    CardWith(Says),
+    Nothing,
+}
+
+pub(super) fn switch_to(state: &mut State, hmonitor: HMONITOR, name: &str, target: usize, focus: Option<HWND>, keep: Option<HWND>, indicator_shows: IndicatorShows) -> Switch {
     if hiding_allowed(state).is_none() {
         return Switch::Refused;
     }
@@ -300,10 +306,11 @@ pub(super) fn switch_to(state: &mut State, hmonitor: HMONITOR, name: &str, targe
         info!("{name}: workspace {}/{count} ({} shown)", target + 1, shown.len());
     }
     let card = card(state, name, target, count);
-    indicator::show(hmonitor, match note {
-        Some(line) => card.with(line),
-        None => card,
-    });
+    match indicator_shows {
+        IndicatorShows::Card => indicator::show(hmonitor, card),
+        IndicatorShows::CardWith(line) => indicator::show(hmonitor, card.with(line)),
+        IndicatorShows::Nothing => {}
+    }
     state.last_stay_send = None;
     save(state);
     Switch::Switched
@@ -425,7 +432,7 @@ pub fn show_workspace(device: &str, workspace: usize) {
     if workspace >= settings::get().count_for(&id) {
         return;
     }
-    switch_to(&mut state, hmonitor, &id, workspace, None, None, None);
+    switch_to(&mut state, hmonitor, &id, workspace, None, None, IndicatorShows::Nothing);
 }
 
 #[cfg(test)]
