@@ -3,7 +3,7 @@
 What changed in each release, newest first. Downloads are on
 [Releases](https://github.com/CanaanGM/des-k/releases).
 
-## Unreleased
+## 0.11.0 (2026-12-15)
 
 - **The overview stays open while you look around.** A click on a workspace tile, a digit,
   Win+1 … Win+9, your switch keys, or a touchpad switch now switches that screen and keeps the
