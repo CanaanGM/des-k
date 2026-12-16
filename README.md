@@ -1,5 +1,7 @@
 # des-k
 
+https://github.com/user-attachments/assets/89524bc7-735c-42f1-881b-0eb1c3d76a25
+
 [![build](https://github.com/CanaanGM/des-k/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/CanaanGM/des-k/actions/workflows/build.yml)
 [![latest release](https://img.shields.io/github/v/release/CanaanGM/des-k)](https://github.com/CanaanGM/des-k/releases/latest)
 
