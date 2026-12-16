@@ -10,7 +10,7 @@ workspaces: you switch the screen under your mouse, and the other screens stay w
 like on macOS or GNOME.
 
 des-k is not a tiling window manager like [komorebi](https://github.com/LGUG2Z/komorebi).
-Windows stay floating; des-k only hides and shows them. A switch takes about 40 ms
+Windows stay floating; des-k only hides and shows them. A switch takes about 40 to 90 ms
 ([how fast is it?](https://canaangm.github.io/des-k/how-it-works.html#how-fast-is-it)).
 
 **The full guide, with pictures: <https://canaangm.github.io/des-k/>**
