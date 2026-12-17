@@ -30,7 +30,8 @@ How it works inside, for developers: <https://canaangm.github.io/des-k/how-it-wo
 3. Windows may say "Windows protected your PC", since the setup has no Windows code signature
    yet. Click **More info**, then **Run anyway**. To be sure the file is des-k's,
    [check the download](#check-a-download) first.
-4. Say **Yes** to the admin prompt. A des-k icon shows up in the tray.
+4. Keep **Install for all users (recommended)**, then say **Yes** to the admin prompt. A des-k
+   icon shows up in the tray.
 
 Keep to one Windows desktop while des-k runs. If des-k is already running, quit it from the
 tray before you press `Win+Tab`, since des-k takes that key over.
@@ -41,7 +42,10 @@ are kept.
 > Why admin? When an admin window (like Task Manager) has focus, Windows stops normal programs
 > from hearing the keyboard. Running des-k as admin keeps the shortcuts working everywhere.
 
-No admin rights, the zip, or building from the code: see
+No admin rights? Choose **Install for me only**. Your shortcuts then stop while an admin window
+has focus, and updates open the release page. See
+[for all users, or for me only](https://canaangm.github.io/des-k/#for-all-users-or-for-me-only)
+for every difference. The zip, or building from the code: see
 [other ways to install](https://canaangm.github.io/des-k/#how-do-i-install-it).
 
 ## Shortcuts
