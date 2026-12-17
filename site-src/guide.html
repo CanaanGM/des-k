@@ -115,8 +115,23 @@ footnote: des-k is free software by CanaanGM, under the <a href="https://github.
   </ul>
   <p>CI builds each release from its tagged commit, and an approver approves each signing by hand.</p>
   <p><strong>Privacy:</strong> This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. For des-k, that is only the update check you click (<a href="#what-des-k-keeps">what des-k keeps</a>).</p>
+  <h3 id="for-all-users-or-for-me-only">For all users, or for me only</h3>
+  <p>Setup asks how to install des-k. Pick <strong>Install for all users (recommended)</strong> if your account is an admin. Pick <strong>Install for me only</strong> if it isn't, on a work laptop, say. Both give you the same workspaces and settings. They differ in what des-k can reach:</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th></th><th>For all users (runs as admin)</th><th>For me only (runs without admin)</th></tr></thead>
+    <tbody>
+      <tr><td>What it needs</td><td>An admin account. You say <strong>Yes</strong> to the UAC prompt yourself.</td><td>No admin, no UAC prompt.</td></tr>
+      <tr><td>Where des-k goes</td><td><code>C:\Program Files\des-k</code>. Only admins can change it.</td><td><code>%LOCALAPPDATA%\Programs\des-k</code>. Any program running as you can change it.</td></tr>
+      <tr><td>How it starts</td><td>The task <code>des-k</code> starts it as admin when you sign in.</td><td>The task <code>des-k</code> starts it with your normal rights when you sign in.</td></tr>
+      <tr><td>Your shortcuts</td><td>Work whatever window has focus.</td><td>Stop while an admin window has focus, like Task Manager or an admin terminal.</td></tr>
+      <tr><td>Admin windows</td><td>Moves and closes them like any other window.</td><td>Cannot move or close them. The finder and the overview say "Can't close an admin window".</td></tr>
+      <tr><td>Updates</td><td><strong>Install X.Y.Z</strong> in the tray downloads the setup, checks its signature and installs it.</td><td><strong>Install X.Y.Z</strong> opens the release page. You download and run the new setup yourself.</td></tr>
+      <tr><td>Settings, layout and log</td><td><code>%LOCALAPPDATA%\des-k</code></td><td>The same folder</td></tr>
+    </tbody>
+  </table></div>
+  <p>The for me only copy runs with your rights and nothing more, so a program that changes its files gains nothing it didn't already have. That's why it never runs as admin. <a href="https://github.com/CanaanGM/des-k/blob/main/SECURITY.md#what-runs-as-admin">SECURITY.md</a> lists what each one runs as.</p>
+  <p>To see which one you have, look for <code>des-k.exe</code> in <code>C:\Program Files\des-k</code>. It's there only when you installed for all users.</p>
   <h3>Other ways to install</h3>
-  <p><strong>No admin rights</strong> (a work laptop, say)? Choose <strong>Install for me only</strong> when Setup asks. des-k goes to <code>%LOCALAPPDATA%\Programs\des-k</code> and still starts when you sign in. But without admin, its shortcuts stop while an admin window is in front, and it cannot move or close admin windows. <strong>Install X.Y.Z</strong> opens the release page instead, so you run the newer setup yourself.</p>
   <p><strong>From the zip.</strong> The release also has a zip with the same <code>des-k.exe</code> and <code>install.ps1</code>. Unzip it, open a terminal in that folder and run:</p>
   <pre data-lang="powershell"><code>powershell -ExecutionPolicy Bypass -File install.ps1</code></pre>
   <p><strong>From the code.</strong> You need <a href="#which-windows-builds-was-des-k-tried-on">Windows 11</a>, <a href="https://rustup.rs">Rust</a> and <a href="https://git-scm.com">Git</a>.</p>
