@@ -579,14 +579,15 @@ pub fn start() {
     if STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| {
+    let read_gestures = || {
         let Some(reader) = create_reader_window() else { return };
         READER_WINDOW.store(reader.0 as isize, Ordering::Relaxed);
         read_every_touchpad();
         if hear_touchpads(reader) {
             crate::keys::dispatch_this_threads_messages();
         }
-    });
+    };
+    std::thread::Builder::new().name("touchpad".into()).spawn(read_gestures).expect("touchpad thread");
 }
 
 #[cfg(test)]
