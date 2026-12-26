@@ -3,7 +3,7 @@ headline: Why each <em>unsafe</em> call is sound
 lede: des-k's whole job is talking to Windows, and Rust can't check a call into Windows. Each such call sits in an <code>unsafe</code> block, and the line above it links to a section here. Each section is one kind of call: why des-k needs it, and what the code makes sure of before it calls.
 pills: For <b>developers</b> | Written in <b>Rust</b> | One section per <b>kind of call</b> | Checked against <b>0.10.0</b>
 status: draft
-updated: 2026-11-29
+updated: 2026-12-26
 related: <a href="https://canaangm.github.io/des-k/how-it-works.html">How it works</a> | <a href="https://github.com/CanaanGM/des-k">The code on GitHub</a> | <a href="https://github.com/CanaanGM/des-k/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
 link: https://canaangm.github.io/des-k/code.html
 seo_title: Why each unsafe call in des-k is sound
@@ -133,6 +133,7 @@ footnote: des-k is free software by CanaanGM, under the <a href="https://github.
     <li>An enumeration callback runs only inside the call that started it, on the same thread, before that call returns.</li>
     <li>A win event hook is set out of context, so it runs on the thread that set it, inside that thread's <code>GetMessageW</code>. It does only quick work there, such as posting a message, and returns. It never takes the lock on des-k's lists, which may already be held further up that thread.</li>
     <li>The low level keyboard hook runs on the keyboard thread, inside its <code>GetMessageW</code>, for every key anyone presses. Windows removes a hook that answers too slowly, without a word, so the hook does no slow work. A watch on the same thread counts keys through raw input too. Keys raw input saw that the hook never did mean Windows removed it, and des-k installs it again.</li>
+    <li>Windows can call the keyboard hook again before it has returned. While des-k types a key of its own, it waits for the keyboard hooks of other programs. A key can reach the same thread during that wait, if another program types it, or if a hook is so slow that Windows stops waiting for it. So the hook first finishes every change to what it remembers, and types after that. It never holds a <code>RefCell</code> borrow while it types.</li>
     <li>Raw keyboard input is off while one of des-k's own windows has focus. With it on, Windows skips the hook of the process that has focus, so Win+Tab over des-k's overview would open Task View.</li>
     <li>A window procedure runs on the thread that created its window. The keyboard and touchpad threads each create a message only window, register its class with that procedure and a class name that lives for the whole run, and pump messages for it, so their timers and raw input arrive there. A window that reads raw input passes <code>WM_INPUT</code> on to <code>DefWindowProcW</code> too, which frees what Windows allocated for it.</li>
     <li>The finder and the settings page each swap their text box's window procedure for one of their own with <code>SetWindowLongPtrW</code>, and keep the old one, which that call hands back, as a number. That number is turned back into a procedure only to pass messages on through <code>CallWindowProcW</code>. Each text box is des-k's own child window on the same thread, so its old procedure stays loaded for the whole run.</li>

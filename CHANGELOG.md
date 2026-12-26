@@ -3,6 +3,15 @@
 What changed in each release, newest first. Downloads are on
 [Releases](https://github.com/CanaanGM/des-k/releases).
 
+## Unreleased
+
+- **Switching while another program is busy with the keyboard no longer ends des-k.** With the
+  Copilot key set to act as Right Ctrl, a second key could end des-k in the middle of a switch, if
+  another program was slow to pass keys on or typed at that moment. Every hidden window came back,
+  and the shortcuts stopped until you started des-k again.
+- **A shortcut works again on the next press.** At such a moment des-k could also miss that you let
+  go of a key, such as Win+F, and then ignored your next press of it.
+
 ## 0.11.0 (2026-12-15)
 
 - **The overview stays open while you look around.** A click on a workspace tile, a digit,

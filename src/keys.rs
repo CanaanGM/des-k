@@ -15,6 +15,7 @@ use crate::settings::{self, ALT, CTRL, Combo, SHIFT, WIN};
 
 const DES_K_INPUT_TAG: usize = 0x7064_6B73;
 const UNASSIGNED_KEY: u16 = 0xE8;
+const TAP_UNASSIGNED_KEY: [(u16, bool); 2] = [(UNASSIGNED_KEY, false), (UNASSIGNED_KEY, true)];
 const F23_FROM_THE_COPILOT_KEY: u16 = VK_F23.0;
 const LEFT_WIN: u16 = VK_LWIN.0;
 const LEFT_SHIFT: u16 = VK_LSHIFT.0;
@@ -75,7 +76,7 @@ pub fn recording_window() -> Option<HWND> {
     (raw_window != 0).then_some(HWND(raw_window as *mut _))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct CopilotKey {
     win_down: bool,
     win_down_before_last_win_press: bool,
@@ -93,7 +94,7 @@ enum WinProbe {
 }
 
 thread_local! {
-    static COPILOT_KEY: RefCell<CopilotKey> = RefCell::default();
+    static COPILOT_KEY: Cell<CopilotKey> = Cell::default();
     static HELD_SHORTCUT_KEY: Cell<Option<u16>> = const { Cell::new(None) };
     static KEYS_THE_RECORDER_OWNS: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
@@ -126,42 +127,64 @@ fn post_to_main(message: u32, wparam: usize, lparam: isize) {
     }
 }
 
-fn recorder(vk: u16, up: bool) -> bool {
-    let recording = RECORDING.load(Ordering::Relaxed);
-    KEYS_THE_RECORDER_OWNS.with_borrow_mut(|owned| {
-        let slot = vk as usize & 0xFF;
-        if up {
-            if owned[slot] {
-                owned[slot] = false;
-                return SWALLOW;
-            }
-            let went_down_before_recording = recording;
-            if went_down_before_recording && releasing_opens_a_menu(modifier_bit(vk)) {
-                tap_unassigned_key();
-            }
-            return PASS_ON;
-        }
-        let is_repeat = owned[slot];
-        if is_repeat {
-            return SWALLOW;
-        }
-        if !recording {
-            return PASS_ON;
-        }
-        owned[slot] = true;
-        if modifier_bit(vk) == 0 {
-            let modifiers_windows_never_saw = owned.iter().enumerate().filter(|(_, down)| **down).fold(0, |bits, (key, _)| bits | modifier_bit(key as u16));
-            post_to_main(WM_RECORDED, vk as usize, (modifiers_held_now() | modifiers_windows_never_saw) as isize);
-        }
-        SWALLOW
-    })
+trait WindowsCalls {
+    fn modifiers_held(&self) -> u8;
+    fn type_keys(&self, keys: &[(u16, bool)]);
+    fn post_to_main(&self, message: u32, wparam: usize, lparam: isize);
 }
 
-fn route(vk: u16, up: bool, settings: &settings::Settings) -> bool {
-    if RECORDING.load(Ordering::Relaxed) || KEYS_THE_RECORDER_OWNS.with_borrow(|owned| owned[vk as usize & 0xFF]) {
-        return recorder(vk, up);
+struct RealWindows;
+
+impl WindowsCalls for RealWindows {
+    fn modifiers_held(&self) -> u8 {
+        modifiers_held_now()
     }
-    shortcut(vk, up, settings)
+
+    fn type_keys(&self, keys: &[(u16, bool)]) {
+        send_own_keys(keys);
+    }
+
+    fn post_to_main(&self, message: u32, wparam: usize, lparam: isize) {
+        post_to_main(message, wparam, lparam);
+    }
+}
+
+fn recorder(vk: u16, up: bool, windows: &impl WindowsCalls) -> bool {
+    let recording = RECORDING.load(Ordering::Relaxed);
+    let slot = vk as usize & 0xFF;
+    if up {
+        let was_owned = KEYS_THE_RECORDER_OWNS.with_borrow_mut(|owned| std::mem::take(&mut owned[slot]));
+        if was_owned {
+            return SWALLOW;
+        }
+        let went_down_before_recording = recording;
+        if went_down_before_recording && releasing_opens_a_menu(modifier_bit(vk)) {
+            windows.type_keys(&TAP_UNASSIGNED_KEY);
+        }
+        return PASS_ON;
+    }
+    let is_repeat = KEYS_THE_RECORDER_OWNS.with_borrow(|owned| owned[slot]);
+    if is_repeat {
+        return SWALLOW;
+    }
+    if !recording {
+        return PASS_ON;
+    }
+    let modifiers_windows_never_saw = KEYS_THE_RECORDER_OWNS.with_borrow_mut(|owned| {
+        owned[slot] = true;
+        owned.iter().enumerate().filter(|(_, down)| **down).fold(0, |bits, (key, _)| bits | modifier_bit(key as u16))
+    });
+    if modifier_bit(vk) == 0 {
+        windows.post_to_main(WM_RECORDED, vk as usize, (windows.modifiers_held() | modifiers_windows_never_saw) as isize);
+    }
+    SWALLOW
+}
+
+fn route(vk: u16, up: bool, settings: &settings::Settings, windows: &impl WindowsCalls) -> bool {
+    if RECORDING.load(Ordering::Relaxed) || KEYS_THE_RECORDER_OWNS.with_borrow(|owned| owned[vk as usize & 0xFF]) {
+        return recorder(vk, up, windows);
+    }
+    shortcut(vk, up, settings, windows)
 }
 
 fn key_event(vk: u16, up: bool, tag: usize) -> INPUT {
@@ -196,7 +219,7 @@ fn send_own_keys(keys: &[(u16, bool)]) {
 }
 
 fn tap_unassigned_key() {
-    send_own_keys(&[(UNASSIGNED_KEY, false), (UNASSIGNED_KEY, true)]);
+    send_own_keys(&TAP_UNASSIGNED_KEY);
 }
 
 pub fn let_des_k_move_focus() {
@@ -297,14 +320,14 @@ fn acts_once_per_press(message: u32) -> bool {
     matches!(message, WM_SEND | WM_SEND_TO | WM_FINDER | WM_OVERVIEW | WM_PIN | WM_HINTS | WM_BACK | WM_PAUSE)
 }
 
-fn shortcut(vk: u16, up: bool, settings: &settings::Settings) -> bool {
+fn shortcut(vk: u16, up: bool, settings: &settings::Settings, windows: &impl WindowsCalls) -> bool {
     if is_the_rest_of_a_held_shortcut(vk, up) {
         return SWALLOW;
     }
     if !could_be_a_shortcut(vk, settings) {
         return PASS_ON;
     }
-    let combo = Combo { mods: modifiers_held_now(), vk };
+    let combo = Combo { mods: windows.modifiers_held(), vk };
     let Some((message, wparam, follow)) = decide(settings, combo) else {
         return PASS_ON;
     };
@@ -312,13 +335,13 @@ fn shortcut(vk: u16, up: bool, settings: &settings::Settings) -> bool {
         return PASS_ON;
     }
     if !up {
-        if releasing_opens_a_menu(combo.mods) {
-            tap_unassigned_key();
-        }
         if acts_once_per_press(message) {
             HELD_SHORTCUT_KEY.set(Some(vk));
         }
-        post_to_main(message, wparam as usize, follow);
+        if releasing_opens_a_menu(combo.mods) {
+            windows.type_keys(&TAP_UNASSIGNED_KEY);
+        }
+        windows.post_to_main(message, wparam as usize, follow);
     }
     SWALLOW
 }
@@ -327,22 +350,38 @@ fn des_k_takes(message: u32, paused: bool) -> bool {
     !paused || message == WM_PAUSE
 }
 
+enum CopilotKeyHeard {
+    AnotherKey,
+    ItsOwn,
+    ItsOwnSoType(Vec<(u16, bool)>),
+}
+
 impl CopilotKey {
-    fn takes(&mut self, vk: u16, up: bool) -> bool {
+    fn hear(&mut self, vk: u16, up: bool) -> CopilotKeyHeard {
+        if self.pressing {
+            return self.hear_while_pressing(vk, up);
+        }
+        self.track_left_win_and_shift(vk, up);
+        if (vk, up) == (F23_FROM_THE_COPILOT_KEY, false) {
+            return CopilotKeyHeard::ItsOwnSoType(self.turn_into_right_ctrl());
+        }
+        CopilotKeyHeard::AnotherKey
+    }
+
+    fn hear_while_pressing(&mut self, vk: u16, up: bool) -> CopilotKeyHeard {
         match (vk, up) {
-            (F23_FROM_THE_COPILOT_KEY, false) => true,
+            (F23_FROM_THE_COPILOT_KEY, false) => CopilotKeyHeard::ItsOwn,
             (F23_FROM_THE_COPILOT_KEY, true) => {
-                send_own_keys(&[(VK_RCONTROL.0, true)]);
                 self.f23_released = true;
-                true
+                CopilotKeyHeard::ItsOwnSoType(vec![(VK_RCONTROL.0, true)])
             }
-            (LEFT_WIN | LEFT_SHIFT, false) => true,
-            (LEFT_SHIFT, true) if self.f23_released => true,
+            (LEFT_WIN | LEFT_SHIFT, false) => CopilotKeyHeard::ItsOwn,
+            (LEFT_SHIFT, true) if self.f23_released => CopilotKeyHeard::ItsOwn,
             (LEFT_WIN, true) if self.f23_released => {
                 self.pressing = false;
-                true
+                CopilotKeyHeard::ItsOwn
             }
-            _ => false,
+            _ => CopilotKeyHeard::AnotherKey,
         }
     }
 
@@ -362,10 +401,10 @@ impl CopilotKey {
         }
     }
 
-    fn turn_into_right_ctrl(&mut self) {
+    fn turn_into_right_ctrl(&mut self) -> Vec<(u16, bool)> {
         let shift_came_from_copilot = !self.shift_down_before_last_shift_press;
         let win_came_from_copilot = !self.win_down_before_last_win_press;
-        let mut keys = vec![(UNASSIGNED_KEY, false), (UNASSIGNED_KEY, true)];
+        let mut keys = TAP_UNASSIGNED_KEY.to_vec();
         if shift_came_from_copilot {
             keys.push((LEFT_SHIFT, true));
             self.shift_down = false;
@@ -375,7 +414,6 @@ impl CopilotKey {
             self.win_down = false;
         }
         keys.push((VK_RCONTROL.0, false));
-        send_own_keys(&keys);
         KEYS_THE_RECORDER_OWNS.with_borrow_mut(|owned| {
             if shift_came_from_copilot {
                 owned[LEFT_SHIFT as usize] = false;
@@ -386,25 +424,25 @@ impl CopilotKey {
         });
         self.pressing = true;
         self.f23_released = false;
+        keys
     }
 }
 
-fn handle_key(vk: u16, up: bool) -> bool {
-    let settings = settings::get();
+fn handle_key(vk: u16, up: bool, settings: &settings::Settings, windows: &impl WindowsCalls) -> bool {
     if !settings.copilot_as_right_ctrl {
-        return route(vk, up, &settings);
+        return route(vk, up, settings, windows);
     }
-    COPILOT_KEY.with_borrow_mut(|copilot| {
-        if copilot.pressing {
-            return if copilot.takes(vk, up) { SWALLOW } else { route(vk, up, &settings) };
+    let mut copilot = COPILOT_KEY.get();
+    let heard = copilot.hear(vk, up);
+    COPILOT_KEY.set(copilot);
+    match heard {
+        CopilotKeyHeard::AnotherKey => route(vk, up, settings, windows),
+        CopilotKeyHeard::ItsOwn => SWALLOW,
+        CopilotKeyHeard::ItsOwnSoType(keys) => {
+            windows.type_keys(&keys);
+            SWALLOW
         }
-        copilot.track_left_win_and_shift(vk, up);
-        if (vk, up) == (F23_FROM_THE_COPILOT_KEY, false) {
-            copilot.turn_into_right_ctrl();
-            return SWALLOW;
-        }
-        route(vk, up, &settings)
-    })
+    }
 }
 
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
@@ -415,7 +453,7 @@ unsafe extern "system" fn on_key_event(code: i32, wparam: WPARAM, lparam: LPARAM
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
         if event.dwExtraInfo != DES_K_INPUT_TAG {
-            let swallowed = handle_key(event.vkCode as u16, up);
+            let swallowed = handle_key(event.vkCode as u16, up, &settings::get(), &RealWindows);
             probe_win_key_state(event.vkCode as u16, up, swallowed, event.time);
             if swallowed {
                 return LRESULT(1);
@@ -560,11 +598,12 @@ pub fn dispatch_this_threads_messages() {
 
 pub fn spawn(main_thread: u32) {
     MAIN_THREAD.store(main_thread, Ordering::Relaxed);
-    std::thread::spawn(|| {
+    let hear_every_key = || {
         HOOK.set(Some(install_hook().expect("keyboard hook")));
         start_watching_the_hook();
         dispatch_this_threads_messages();
-    });
+    };
+    std::thread::Builder::new().name("keyboard".into()).spawn(hear_every_key).expect("keyboard thread");
 }
 
 #[cfg(test)]
@@ -574,6 +613,125 @@ mod tests {
 
     fn combo(mods: u8, vk: u16) -> Combo {
         Combo { mods, vk }
+    }
+
+    static ONE_TEST_AT_A_TIME_MAY_RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn hold_recording() -> std::sync::MutexGuard<'static, ()> {
+        ONE_TEST_AT_A_TIME_MAY_RECORD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct WindowsThatDeliversAKeyWhileDesKTypes {
+        settings: Settings,
+        modifiers: u8,
+        arrives_while_typing: Cell<Option<(u16, bool)>>,
+        answer_to_the_key_that_arrived: Cell<Option<bool>>,
+        typed: RefCell<Vec<(u16, bool)>>,
+        told_main: RefCell<Vec<(u32, usize, isize)>>,
+    }
+
+    impl WindowsThatDeliversAKeyWhileDesKTypes {
+        fn new(copilot_as_right_ctrl: bool, modifiers: u8) -> Self {
+            Self {
+                settings: Settings { copilot_as_right_ctrl, ..Settings::default() },
+                modifiers,
+                arrives_while_typing: Cell::new(None),
+                answer_to_the_key_that_arrived: Cell::new(None),
+                typed: RefCell::default(),
+                told_main: RefCell::default(),
+            }
+        }
+
+        fn key(&self, vk: u16, up: bool) -> bool {
+            handle_key(vk, up, &self.settings, self)
+        }
+
+        fn key_with_another_arriving(&self, vk: u16, up: bool, arriving: (u16, bool)) -> (bool, Option<bool>) {
+            self.arrives_while_typing.set(Some(arriving));
+            let answer = self.key(vk, up);
+            (answer, self.answer_to_the_key_that_arrived.take())
+        }
+    }
+
+    impl WindowsCalls for WindowsThatDeliversAKeyWhileDesKTypes {
+        fn modifiers_held(&self) -> u8 {
+            self.modifiers
+        }
+
+        fn type_keys(&self, keys: &[(u16, bool)]) {
+            self.typed.borrow_mut().extend_from_slice(keys);
+            if let Some((vk, up)) = self.arrives_while_typing.take() {
+                self.answer_to_the_key_that_arrived.set(Some(self.key(vk, up)));
+            }
+        }
+
+        fn post_to_main(&self, message: u32, wparam: usize, lparam: isize) {
+            self.told_main.borrow_mut().push((message, wparam, lparam));
+        }
+    }
+
+    fn on_a_new_hook_thread(scenario: impl FnOnce() + Send) {
+        let ran = std::thread::scope(|scope| scope.spawn(scenario).join());
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn a_second_press_while_des_k_types_its_own_key_switches_too_so_stepping_fast_never_ends_des_k() {
+        let _recording = hold_recording();
+        on_a_new_hook_thread(|| {
+            let windows = WindowsThatDeliversAKeyWhileDesKTypes::new(true, WIN | CTRL);
+            assert_eq!(windows.key_with_another_arriving(VK_LEFT.0, false, (VK_LEFT.0, false)), (SWALLOW, Some(SWALLOW)));
+            let one_step_back = (WM_APP, PREVIOUS as usize, 0);
+            assert_eq!(*windows.told_main.borrow(), [one_step_back, one_step_back]);
+        });
+    }
+
+    #[test]
+    fn a_shortcut_let_go_while_des_k_types_its_own_key_works_on_the_next_press() {
+        let _recording = hold_recording();
+        on_a_new_hook_thread(|| {
+            let windows = WindowsThatDeliversAKeyWhileDesKTypes::new(false, WIN | CTRL);
+            let pin_key = b'U' as u16;
+            assert_eq!(windows.key_with_another_arriving(pin_key, false, (pin_key, true)), (SWALLOW, Some(SWALLOW)));
+            assert_eq!(windows.key(pin_key, false), SWALLOW);
+            assert_eq!(*windows.told_main.borrow(), [(WM_PIN, 0, 0), (WM_PIN, 0, 0)]);
+        });
+    }
+
+    #[test]
+    fn the_copilot_keys_own_win_and_shift_stay_swallowed_when_they_arrive_while_des_k_types_right_ctrl() {
+        let _recording = hold_recording();
+        on_a_new_hook_thread(|| {
+            let windows = WindowsThatDeliversAKeyWhileDesKTypes::new(true, 0);
+            assert_eq!((windows.key(LEFT_WIN, false), windows.key(LEFT_SHIFT, false)), (PASS_ON, PASS_ON));
+            assert_eq!(windows.key_with_another_arriving(F23_FROM_THE_COPILOT_KEY, false, (LEFT_WIN, false)), (SWALLOW, Some(SWALLOW)));
+            assert_eq!(windows.key_with_another_arriving(F23_FROM_THE_COPILOT_KEY, true, (LEFT_SHIFT, true)), (SWALLOW, Some(SWALLOW)));
+            assert_eq!(windows.key(LEFT_WIN, true), SWALLOW);
+            let right_ctrl = VK_RCONTROL.0;
+            let turned_into_right_ctrl = [(UNASSIGNED_KEY, false), (UNASSIGNED_KEY, true), (LEFT_SHIFT, true), (LEFT_WIN, true), (right_ctrl, false), (right_ctrl, true)];
+            assert_eq!(*windows.typed.borrow(), turned_into_right_ctrl);
+            assert_eq!(windows.key(LEFT_WIN, false), PASS_ON, "the next Win is yours again");
+        });
+    }
+
+    #[test]
+    fn a_key_pressed_while_recording_starts_with_win_still_held_is_recorded_though_des_k_types_its_own_key() {
+        let _recording = hold_recording();
+        RECORDING.store(true, Ordering::Relaxed);
+        let ran = std::panic::catch_unwind(|| {
+            on_a_new_hook_thread(|| {
+                let windows = WindowsThatDeliversAKeyWhileDesKTypes::new(false, 0);
+                let recorded = b'K' as u16;
+                assert_eq!(windows.key_with_another_arriving(LEFT_WIN, true, (recorded, false)), (PASS_ON, Some(SWALLOW)));
+                assert_eq!(*windows.told_main.borrow(), [(WM_RECORDED, recorded as usize, 0)]);
+            });
+        });
+        RECORDING.store(false, Ordering::Relaxed);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
@@ -634,6 +792,7 @@ mod tests {
 
     #[test]
     fn only_the_window_recording_can_stop_it_so_a_key_never_lands_in_the_other_window() {
+        let _recording = hold_recording();
         let (page, hints) = (HWND(3 as *mut _), HWND(4 as *mut _));
         record(page, true);
         record(hints, true);

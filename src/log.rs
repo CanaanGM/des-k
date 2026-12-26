@@ -182,9 +182,14 @@ pub fn flush() {
     lock().flush(&mut Stderr, &stamp);
 }
 
+fn panic_words(thread: Option<&str>, message: Option<&str>, at: Option<(&str, u32)>) -> String {
+    let thread = thread.map_or("an unnamed thread".to_string(), |name| format!("the {name} thread"));
+    let at = at.map_or(String::new(), |(file, line)| format!(" at {file}:{line}"));
+    format!("panic on {thread}: {}{at}", message.unwrap_or("(no message)"))
+}
+
 pub fn panic(info: &std::panic::PanicHookInfo) {
-    let at = info.location().map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));
-    let msg = format!("panic: {}{at}", info.payload_as_str().unwrap_or("(no message)"));
+    let msg = panic_words(std::thread::current().name(), info.payload_as_str(), info.location().map(|location| (location.file(), location.line())));
     let stamp = now();
     let mut w = match WRITER.try_lock() {
         Ok(w) => w,
@@ -374,6 +379,13 @@ mod tests {
         w.push(&mut s, "S", Level::Info, "a".into());
         w.push(&mut s, "S", Level::Info, "b".into());
         assert!(!s.0.contains(&"<rolled>".to_string()));
+    }
+
+    #[test]
+    fn a_panic_names_its_thread_so_the_log_tells_the_keyboard_hook_from_a_switch() {
+        let std_file = Some((r"library\std\src\thread\local.rs", 714));
+        assert_eq!(panic_words(Some("keyboard"), Some("RefCell already borrowed"), std_file), r"panic on the keyboard thread: RefCell already borrowed at library\std\src\thread\local.rs:714");
+        assert_eq!(panic_words(None, None, None), "panic on an unnamed thread: (no message)");
     }
 
     #[test]
