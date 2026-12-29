@@ -11,6 +11,9 @@ What changed in each release, newest first. Downloads are on
   and the shortcuts stopped until you started des-k again.
 - **A shortcut works again on the next press.** At such a moment des-k could also miss that you let
   go of a key, such as Win+F, and then ignored your next press of it.
+- **Alt+Tab stays on your workspace.** A Store app hidden on another workspace, such as Settings or
+  Calculator, stayed in the Alt+Tab list. Picking it took you to its workspace, and with one window
+  open where you were, a quick Alt+Tab always did. It now leaves the list while it is hidden.
 
 ## 0.11.0 (2026-12-15)
 

@@ -195,10 +195,12 @@ const IID_APPLICATION_VIEW: GUID = GUID::from_u128(0x372E1D3B_38D3_42E4_A15B_8AB
 const SLOT_COLLECTION_GET_VIEW_FOR_HWND: usize = 6;
 const SLOT_VIEW_GET_THUMBNAIL_WINDOW: usize = 9;
 const SLOT_VIEW_SET_CLOAK: usize = 12;
+const SLOT_VIEW_SET_SHOW_IN_SWITCHERS: usize = 28;
 
 const CLOAK_TYPE_DEFAULT: u32 = 1;
 const CLOAK_ON: i32 = 2;
 const CLOAK_OFF: i32 = 0;
+const OUT_OF_SWITCHERS: i32 = 0;
 
 // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
 unsafe fn vtable_slot(object: *mut c_void, index: usize) -> *const c_void {
@@ -237,6 +239,23 @@ fn call_set_cloak(view: &IUnknown, cloak: i32) -> Result<()> {
     }
 }
 
+fn call_set_show_in_switchers(view: &IUnknown, show: i32) -> HRESULT {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    unsafe {
+        let set_show_in_switchers: extern "system" fn(*mut c_void, i32) -> HRESULT =
+            std::mem::transmute(vtable_slot(view.as_raw(), SLOT_VIEW_SET_SHOW_IN_SWITCHERS));
+        set_show_in_switchers(view.as_raw(), show)
+    }
+}
+
+fn leave_alt_tab_until_shown(view: &IUnknown, window: HWND) {
+    let answer = call_set_show_in_switchers(view, OUT_OF_SWITCHERS);
+    let left_with_its_cloak_as_ordinary_windows_do = answer == E_NOTIMPL;
+    if answer.is_err() && !left_with_its_cloak_as_ordinary_windows_do {
+        warn!("cloak: {:?} may stay in Alt+Tab while hidden ({:#010X})", window.0, answer.0 as u32);
+    }
+}
+
 pub struct Shell {
     view_collection: Option<IUnknown>,
     taskbar: ITaskbarList,
@@ -258,6 +277,15 @@ impl Shell {
         self.set_cloak_and_taskbar_button(window, true)
     }
 
+    pub fn adopt_cloaked(&self, window: HWND) {
+        adopt_cloaked(window);
+        match self.view_with_known_slots(window) {
+            Ok(view) => leave_alt_tab_until_shown(&view, window),
+            Err(_) if layout_unknown() => {}
+            Err(error) => warn!("cloak: {:?} may stay in Alt+Tab while hidden: {error}", window.0),
+        }
+    }
+
     pub fn uncloak(&self, window: HWND) -> Result<()> {
         self.set_cloak_and_taskbar_button(window, false)
     }
@@ -276,13 +304,22 @@ impl Shell {
     }
 
     fn set_cloak(&self, window: HWND, cloak: bool) -> Result<()> {
+        let view = self.view_with_known_slots(window)?;
+        SET_CLOAK_CALLS.fetch_add(1, Ordering::Relaxed);
+        call_set_cloak(&view, if cloak { CLOAK_ON } else { CLOAK_OFF })?;
+        if cloak {
+            leave_alt_tab_until_shown(&view, window);
+        }
+        Ok(())
+    }
+
+    fn view_with_known_slots(&self, window: HWND) -> Result<IUnknown> {
         let view = self.application_view(window)?;
         if !thumbnail_window_is(&view, window) {
             LAYOUT_MISMATCHES.fetch_add(1, Ordering::Relaxed);
             return Err(Error::new(E_UNEXPECTED, "IApplicationView layout mismatch"));
         }
-        SET_CLOAK_CALLS.fetch_add(1, Ordering::Relaxed);
-        call_set_cloak(&view, if cloak { CLOAK_ON } else { CLOAK_OFF })
+        Ok(view)
     }
 
     fn application_view(&self, window: HWND) -> Result<IUnknown> {

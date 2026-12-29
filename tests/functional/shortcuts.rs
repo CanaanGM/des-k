@@ -7,6 +7,7 @@ pub const SEND_NEXT_STAY: [VIRTUAL_KEY; 4] = [VK_LWIN, VK_LCONTROL, VK_LMENU, VK
 pub const BACK: [VIRTUAL_KEY; 2] = [VK_LWIN, VK_BACK];
 pub const FINDER: [VIRTUAL_KEY; 2] = [VK_LWIN, VK_F];
 pub const OVERVIEW: [VIRTUAL_KEY; 2] = [VK_LWIN, VK_TAB];
+pub const ALT_TAB: [VIRTUAL_KEY; 2] = [VK_LMENU, VK_TAB];
 pub const PIN: [VIRTUAL_KEY; 3] = [VK_LWIN, VK_LCONTROL, VK_U];
 pub const PAUSE_SETTING: &str = "[shortcuts]\npause = [\"Win+Alt+P\"]\n";
 pub const PAUSE: [VIRTUAL_KEY; 3] = [VK_LWIN, VK_LMENU, VK_P];

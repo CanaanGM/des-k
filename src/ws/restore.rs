@@ -276,12 +276,12 @@ fn adopt_hidden(state: &mut State, hidden_to_adopt: Vec<(ScreenId, usize, RawWin
         match state.monitors.get_mut(&id) {
             Some(monitor) if present.contains(&id) && workspace < monitor.hidden.len() && monitor.active != workspace => {
                 monitor.hidden[workspace].push(raw);
-                crate::cloak::adopt_cloaked(window);
+                shell.adopt_cloaked(window);
                 kept += 1;
             }
             Some(monitor) if !present.contains(&id) && workspace < monitor.hidden.len() => {
                 monitor.hidden[workspace].push(raw);
-                crate::cloak::adopt_cloaked(window);
+                shell.adopt_cloaked(window);
                 kept += 1;
                 fold_now.insert(id);
             }
