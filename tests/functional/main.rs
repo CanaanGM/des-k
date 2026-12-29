@@ -1,3 +1,4 @@
+mod alt_tab;
 mod apps;
 mod desk;
 mod following;
@@ -10,6 +11,7 @@ mod pause;
 mod screen_reader;
 mod settings_file;
 mod shortcuts;
+mod store_app;
 mod switching;
 mod windows_des_k_opens;
 

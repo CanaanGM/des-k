@@ -532,7 +532,7 @@ footer .footnote:empty { display: none; }
     <h1>Why each <em>unsafe</em> call is sound</h1>
     <p>des-k's whole job is talking to Windows, and Rust can't check a call into Windows. Each such call sits in an <code>unsafe</code> block, and the line above it links to a section here. Each section is one kind of call: why des-k needs it, and what the code makes sure of before it calls.</p>
     <div class="pills"><span class="pill">For <b>developers</b></span><span class="pill">Written in <b>Rust</b></span><span class="pill">One section per <b>kind of call</b></span><span class="pill">Checked against <b>0.10.0</b></span></div>
-    <p class="meta"><span class="chip amber">Draft</span><span>Updated <time datetime="2026-12-26">26 Dec 2026</time></span><span>31 min read</span></p>
+    <p class="meta"><span class="chip amber">Draft</span><span>Updated <time datetime="2026-12-29">29 Dec 2026</time></span><span>31 min read</span></p>
   </header>
   <aside class="related" aria-label="Related"><p class="toc-title">Related</p><ul><li><a href="https://canaangm.github.io/des-k/how-it-works.html">How it works</a></li><li><a href="https://github.com/CanaanGM/des-k">The code on GitHub</a></li><li><a href="https://github.com/CanaanGM/des-k/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a></li></ul></aside>
   <main class="sections">
@@ -731,7 +731,7 @@ footer .footnote:empty { display: none; }
 <section class="card" id="undocumented-view">
   <p class="kicker">Kind of call</p>
   <h2>The shell's undocumented window view</h2>
-  <p>Windows' own virtual desktops hide a window by asking the shell to cloak it, through an interface called <code>IApplicationView</code>. Microsoft doesn't document it. des-k calls three of its methods by their place in the object's table of pointers, called a slot. They are <code>GetViewForHwnd</code> (slot 6 of the view collection), <code>GetThumbnailWindow</code> (slot 9 of a view) and <code>SetCloak</code> (slot 12 of a view).</p>
+  <p>Windows' own virtual desktops hide a window by asking the shell to cloak it, through an interface called <code>IApplicationView</code>. Microsoft doesn't document it. des-k calls four of its methods by their place in the object's table of pointers, called a slot. They are <code>GetViewForHwnd</code> (slot 6 of the view collection), <code>GetThumbnailWindow</code> (slot 9 of a view), <code>SetCloak</code> (slot 12 of a view) and <code>SetShowInSwitchers</code> (slot 28 of a view).</p>
   <p>Slots 0 to 2 are the ones every COM object has. The layout comes from Ciantic's AltTabAccessor (MIT license), and was checked on Windows 11 25H2.</p>
   <p><strong>Why <code>unsafe</code>:</strong> nothing describes this interface to Rust. des-k reads a function pointer out of the table, turns it into a function type it wrote itself, and calls it. If a Windows update moved the slots, the same call would run a different method.</p>
   <p><strong>What keeps it sound:</strong></p>
@@ -740,10 +740,12 @@ footer .footnote:empty { display: none; }
     <li>Only a refused id means a layout des-k doesn't know: <code>E_NOINTERFACE</code>, or <code>E_NOTIMPL</code>, which the shell gives for a service id it has never heard of. Any other failure, such as explorer still starting, is tried again later.</li>
     <li>The view collection must be refused twice, at least a second apart, before des-k decides. A slow explorer is never taken for a new Windows.</li>
     <li>Once the layout is known or unknown, it stays that way for the run. On an unknown layout no slot is ever called, and switching hides nothing. The shell object still builds without the collection, so a switch still moves focus, and the tray says why nothing hides.</li>
-    <li>Before every <code>SetCloak</code>, <code>GetThumbnailWindow</code> must give back the same window. If it doesn't, the slots have moved, and des-k refuses to call <code>SetCloak</code>. After three refusals with no cloak since start, the tray warns that hiding doesn't work.</li>
+    <li>Before every <code>SetCloak</code> or <code>SetShowInSwitchers</code>, <code>GetThumbnailWindow</code> must give back the same window. If it doesn't, the slots have moved, and des-k refuses to call either. After three refusals with no cloak since start, the tray warns that hiding doesn't work.</li>
     <li>Each pointer Windows hands back is wrapped at once in a value that releases it when dropped, so it is released exactly once.</li>
     <li><code>SetCloak</code> gets cloak type 1, then 2 to cloak or 0 to show.</li>
+    <li><code>SetShowInSwitchers</code> only ever gets 0, right after a cloak or when des-k adopts a window an earlier des-k hid.</li>
   </ul>
+  <p>Windows leaves a cloaked window out of Alt+Tab, but not a Store app's window. That is what <code>SetShowInSwitchers</code> is for. An ordinary window answers <code>E_NOTIMPL</code>, which des-k ignores, because its cloak already took it off the list. des-k never puts a window back on the list: Windows does that itself when the window shows again, so a des-k that is killed leaves nothing to undo.</p>
   <p>Hiding a window cloaks it first, then removes its taskbar button. If the taskbar step fails, the window is already cloaked, so the caller must show it again or keep it in its lists.</p>
 </section>
 
