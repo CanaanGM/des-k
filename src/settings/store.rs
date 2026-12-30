@@ -175,10 +175,7 @@ fn apply(changes: &[Change]) -> Vec<String> {
     }
     let new = get();
     let has = |k: &str| changes.iter().any(|c| c.key == k);
-    let overview_drawn_for_the_old_settings = crate::overview::is_open();
-    if overview_drawn_for_the_old_settings {
-        crate::overview::close(true);
-    }
+    crate::overview::close_since_it_is_drawn_for_the_old_settings();
     let moves = crate::ws::screens::resize();
     for line in &moves {
         info!("settings: workspaces {line}");

@@ -47,3 +47,27 @@ pub(super) fn show_and_close(device: &str, shown: usize, i: usize) {
     show_and_stay_open(device, shown, i);
     close(true);
 }
+
+pub(super) fn rebuild_after_rearranging() {
+    let places = ws::views::windows();
+    SESSION.with_borrow_mut(|session| {
+        if let Some(session) = session.as_mut()
+            && let Some(was_on) = session.laid_out_from.iter().find(|lives| lives.0 == session.came_from).map(|lives| lives.1.clone())
+        {
+            session.came_from = focus_back_after_a_switch(&places, session.came_from, &was_on);
+        }
+    });
+    rebuild_from(places);
+    read_pictures_for_the_new_tiles();
+}
+
+fn read_pictures_for_the_new_tiles() {
+    let asked = SESSION.with_borrow(|session| {
+        let session = session.as_ref()?;
+        Some((session.screens.first()?.popup, wallpaper_asks(&session.screens)))
+    });
+    let Some((popup, asks)) = asked else { return };
+    wallpaper::check(asks, settings::get().wallpaper_fit);
+    // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
+    unsafe { SetTimer(Some(popup), WALL_TIMER, WALL_POLL_MS, None) };
+}

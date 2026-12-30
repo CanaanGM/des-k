@@ -5,6 +5,13 @@ What changed in each release, newest first. Downloads are on
 
 ## Unreleased
 
+- **Drag a whole workspace to another screen, or to another place on its own.** In the overview,
+  drag a workspace's tile between any two tiles. A mark shows where it will land. It leaves its
+  screen and joins the other, so 4 and 3 become 3 and 4, and the workspaces after it get new
+  numbers. Its windows, its name, its picture and the app rules that name its screen go with it.
+  Each screen keeps 2 to 9 workspaces, so a drag that would break that is refused with a note.
+- **The number and name under a tile are part of the tile.** A click there now switches to that
+  workspace. It used to close the overview.
 - **Switching while another program is busy with the keyboard no longer ends des-k.** With the
   Copilot key set to act as Right Ctrl, a second key could end des-k in the middle of a switch, if
   another program was slow to pass keys on or typed at that moment. Every hidden window came back,

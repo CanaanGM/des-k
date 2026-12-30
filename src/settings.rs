@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub(crate) mod edit;
 pub(crate) mod parse;
+pub(crate) mod rearrange;
 pub(crate) mod store;
 
 use parse::{NAMED_KEYS, action};
@@ -296,6 +297,18 @@ pub enum Pick {
 }
 
 impl Pick {
+    pub fn as_the_file_holds_it(&self) -> toml_edit::Value {
+        match self {
+            Pick::None => "".into(),
+            Pick::Picture(f) | Pick::Folder(f) => f.as_str().into(),
+            Pick::Set(v) => {
+                let mut list: toml_edit::Array = v.iter().map(String::as_str).collect();
+                list.fmt();
+                list.into()
+            }
+        }
+    }
+
     pub fn key(&self) -> String {
         match self {
             Pick::None => String::new(),
@@ -575,6 +588,7 @@ do = "notifications"
 pub const ATTENTION_TEXT: &str = "{{appname}} misses you";
 pub const ATTENTION_MAX: usize = 100;
 pub const NAME_MAX: usize = 32;
+pub const WORKSPACE_COUNTS: std::ops::RangeInclusive<usize> = 2..=9;
 pub const APPS_MAX: usize = 64;
 
 pub struct Current(Guard<Arc<Loaded>>);

@@ -130,7 +130,7 @@ impl Screen {
         let settings = settings::get();
         for (i, rect) in tile_strip(w, h, settings.count_for(&id), self.scale).into_iter().enumerate() {
             let in_this_tile = |place: &&&ws::views::Place| if place.pinned { i == self.shown } else { place.workspace == i };
-            let minis_back_to_front = mine.iter().rev().filter(in_this_tile).filter_map(|place| self.mini_in_tile(rect, place.hwnd)).collect();
+            let minis_back_to_front = mine.iter().rev().filter(in_this_tile).filter_map(|place| self.mini_in_tile(rect, place)).collect();
             let picture_file = tile_picture_file(&settings, &id, i);
             self.tiles.push(Tile { rect, minis_back_to_front, name: names.get(i).cloned().unwrap_or_default(), picture_file, decoded_picture: None });
         }
@@ -156,13 +156,14 @@ impl Screen {
             .collect();
     }
 
-    fn mini_in_tile(&self, tile: RECT, window: HWND) -> Option<Slot> {
+    fn mini_in_tile(&self, tile: RECT, place: &ws::views::Place) -> Option<Slot> {
+        let window = place.hwnd;
         let full = place_in(ws::screens::real_rect(window), self.monitor_rect, tile);
         let rect = intersect(full, tile)?;
         let preview = live_preview(self.popup, window, full, rect);
         let shown_as_card = preview.is_none();
         let icon = if shown_as_card { finder::names::icon(window) } else { HICON::default() };
-        Some(Slot { hwnd: window, rect, title: String::new(), icon, pinned: false, shown_as_card, preview })
+        Some(Slot { hwnd: window, rect, title: String::new(), icon, pinned: place.pinned, shown_as_card, preview })
     }
 
     pub(super) fn drop_previews(&mut self) {
@@ -174,15 +175,35 @@ impl Screen {
         if let Some(slot) = self.slots.iter().find(|slot| inside(&slot.rect, point)) {
             return Hit::SpreadWindow(slot.hwnd);
         }
-        let Some(tile) = self.tiles.iter().position(|tile| inside(&tile.rect, point)) else { return Hit::Background };
+        let Some(tile) = self.tile_at(point) else { return Hit::Background };
         match self.tiles[tile].minis_back_to_front.iter().rev().find(|mini| inside(&mini.rect, point)) {
             Some(mini) => Hit::Mini { tile, window: mini.hwnd },
             None => Hit::Tile(tile),
         }
     }
 
+    pub(super) fn tile_at(&self, point: POINT) -> Option<usize> {
+        let number_and_name_below = self.px(TILE_TO_CHIP + CHIP_H);
+        self.tiles.iter().position(|tile| inside(&RECT { bottom: tile.rect.bottom + number_and_name_below, ..tile.rect }, point))
+    }
+
+    pub(super) fn gap_at(&self, point: POINT) -> Option<usize> {
+        let over_band = point.y < self.band_h();
+        over_band.then(|| self.tiles.iter().filter(|tile| center(&tile.rect).0 < point.x).count())
+    }
+
+    pub(super) fn gap_mark(&self, gap: usize) -> Option<RECT> {
+        let (first, half_gap) = (self.tiles.first()?.rect, self.px(TILE_GAP) / 2);
+        let middle = match gap.checked_sub(1) {
+            Some(before) => self.tiles.get(before)?.rect.right + half_gap,
+            None => first.left - half_gap,
+        };
+        let left = middle - self.px(GAP_MARK_W) / 2;
+        Some(RECT { left, top: first.top - self.px(GAP_MARK_ABOVE_TILE), right: left + self.px(GAP_MARK_W), bottom: first.bottom + self.px(GAP_MARK_BELOW_TILE) })
+    }
+
     pub(super) fn drop_target(&self, point: POINT) -> Option<usize> {
-        self.tiles.iter().position(|tile| inside(&tile.rect, point)).or_else(|| inside(&self.spread_area(), point).then_some(self.shown))
+        self.tile_at(point).or_else(|| inside(&self.spread_area(), point).then_some(self.shown))
     }
 
     pub(super) fn top_left_window(&self) -> Option<HWND> {
@@ -230,6 +251,11 @@ impl Screen {
 
     pub(super) fn all_previews(&self) -> impl Iterator<Item = &Slot> {
         self.slots.iter().chain(self.tiles.iter().flat_map(|tile| &tile.minis_back_to_front))
+    }
+
+    pub(super) fn previews_by_workspace(&self) -> impl Iterator<Item = (usize, &Slot)> {
+        let in_tiles = self.tiles.iter().enumerate().flat_map(|(workspace, tile)| tile.minis_back_to_front.iter().map(move |mini| (workspace, mini)));
+        self.slots.iter().map(|slot| (self.shown, slot)).chain(in_tiles)
     }
 
     pub(super) fn close_button_spot(&self, window: HWND) -> Option<POINT> {
@@ -298,6 +324,7 @@ pub(super) fn bar_words(screen: &Screen, bar: Bar) -> String {
     match bar {
         Bar::Keys => format!("Enter, go to. Drag, move. 1 to {}, show workspace. Ctrl W, close window. Esc, cancel.", screen.tiles.len()),
         Bar::Drag => "Drop on a workspace. Esc, cancel.".into(),
+        Bar::DragWorkspace => "Drop between workspaces, on any screen. Esc, cancel.".into(),
         Bar::Note(note) => {
             let NoteWords { line, under, .. } = note.words();
             format!("{line}. {under}")

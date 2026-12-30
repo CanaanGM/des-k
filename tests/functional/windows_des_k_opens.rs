@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 
 use crate::desk::{Desk, Opening};
 use crate::shortcuts::{ENTER, ESCAPE, FINDER, NEXT, OVERVIEW, digit, jump};
@@ -124,6 +124,26 @@ fn a_tile_click_shows_that_workspace_and_a_double_click_goes_there() {
     input::double_click_at(tiles[1]);
     look::eventually("a double click on tile 2 closes the overview", ACTS_WITHIN, || !overview_shown());
     you_stay_where_you_switched_with_focus_off_the_hidden_windows(&helper);
+}
+
+#[test]
+#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
+fn a_tile_dragged_before_another_takes_its_number_with_its_name_and_the_overview_stays_open() {
+    let (desk, helper) = desk_with_two_windows("overview_reorder", "[names]\nws2 = \"Code\"\n");
+    let tiles = screen_reader::workspace_tile_centers(open_the_overview());
+    let past_the_first_tile = POINT { x: tiles[0].x - (tiles[1].x - tiles[0].x) * 3 / 4, y: tiles[0].y };
+
+    input::drag(tiles[1], past_the_first_tile);
+    desk.wait_for_log("workspace 2 is now", ACTS_WITHIN);
+    the_overview_stays_open_with_no_indicator_on("a dragged tile");
+    look::stays("the helper windows stay shown", NOTHING_HAPPENS_FOR, || helper.all_shown());
+    let settings = std::fs::read_to_string(desk.settings_path()).unwrap();
+    assert!(settings.contains("ws1 = \"Code\"") && !settings.contains("ws2 = "), "the name did not go with its workspace:\n{settings}");
+
+    input::press(&[digit(1)]);
+    look::eventually("1 is now the empty workspace, so the helper windows hide", ACTS_WITHIN, || helper.all_hidden());
+    input::press(&[digit(2)]);
+    look::eventually("the helper windows' workspace is now 2", ACTS_WITHIN, || helper.all_shown());
 }
 
 #[test]

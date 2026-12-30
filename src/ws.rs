@@ -26,6 +26,7 @@ pub(crate) mod alone;
 pub(crate) mod focus;
 pub(crate) mod moves;
 pub(crate) mod pause;
+pub(crate) mod rearrange;
 pub(crate) mod restore;
 pub(crate) mod rules;
 pub(crate) mod screens;
