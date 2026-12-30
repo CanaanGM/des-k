@@ -1,16 +1,21 @@
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, SetTimer,
-    TranslateMessage, WINDOW_EX_STYLE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    ASFW_ANY, AllowSetForegroundWindow, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, SW_SHOWNORMAL, SetTimer, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::look;
 
 pub const TITLES_VARIABLE: &str = "DESK_FUNCTIONAL_HELPER_TITLES";
+const APP_IDS_VARIABLE: &str = "DESK_FUNCTIONAL_HELPER_APP_IDS";
 pub const PROCESS_TEST_NAME: &str = "helper_windows_process";
 const TITLE_SEPARATOR: char = '|';
 const WINDOW_SIZE: (i32, i32) = (480, 320);
@@ -25,9 +30,14 @@ pub struct Helper {
 
 impl Helper {
     pub fn open(titles: &[&str]) -> Helper {
+        Helper::open_as_apps(titles, &[])
+    }
+
+    pub fn open_as_apps(titles: &[&str], app_ids: &[&str]) -> Helper {
         let process = Command::new(std::env::current_exe().unwrap())
             .args([PROCESS_TEST_NAME, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(TITLES_VARIABLE, titles.join(&TITLE_SEPARATOR.to_string()))
+            .env(APP_IDS_VARIABLE, app_ids.join(&TITLE_SEPARATOR.to_string()))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -79,6 +89,17 @@ unsafe extern "system" fn helper_window_procedure(window: HWND, message: u32, wp
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+fn be_an_app_of_its_own(window: HWND, app_id: &str) {
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(window) }.unwrap();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
+    unsafe { store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(app_id)) }.unwrap();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#com
+    unsafe { store.Commit() }.unwrap();
+}
+
 pub fn run_helper_windows_until_killed() {
     let Ok(titles) = std::env::var(TITLES_VARIABLE) else { return };
     let class = w!("des-k-functional-helper");
@@ -88,15 +109,22 @@ pub fn run_helper_windows_until_killed() {
     // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
     unsafe { RegisterClassW(&window_class) };
     let area = look::primary_work_area();
+    let app_ids = std::env::var(APP_IDS_VARIABLE).unwrap_or_default();
+    let mut app_ids = app_ids.split(TITLE_SEPARATOR).filter(|id| !id.is_empty());
     for (index, title) in titles.split(TITLE_SEPARATOR).enumerate() {
         let title = HSTRING::from(title);
         let offset = WINDOW_STEP * index as i32;
         let (x, y) = if area.right > area.left { (area.left + 100 + offset, area.top + 100 + offset) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
         // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
         let created = unsafe {
-            CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR(title.as_ptr()), WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, y, WINDOW_SIZE.0, WINDOW_SIZE.1, None, None, Some(instance.into()), None)
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR(title.as_ptr()), WS_OVERLAPPEDWINDOW, x, y, WINDOW_SIZE.0, WINDOW_SIZE.1, None, None, Some(instance.into()), None)
         };
-        created.unwrap();
+        let window = created.unwrap();
+        if let Some(app_id) = app_ids.next() {
+            be_an_app_of_its_own(window, app_id);
+        }
+        // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+        let _ = unsafe { ShowWindow(window, SW_SHOWNORMAL) };
     }
     // why unsafe: https://canaangm.github.io/des-k/code.html#timers-and-messages
     unsafe { SetTimer(None, 0, GRANT_FOCUS_EVERY_MS, None) };

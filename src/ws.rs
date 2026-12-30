@@ -23,6 +23,7 @@ use crate::restore::{Entry, Fp, Pick};
 use crate::{keys, settings};
 
 pub(crate) mod alone;
+mod buttons;
 pub(crate) mod focus;
 pub(crate) mod moves;
 pub(crate) mod pause;
@@ -35,6 +36,7 @@ pub(crate) mod switch;
 pub(crate) mod views;
 mod win;
 
+use buttons::*;
 use focus::*;
 use moves::*;
 use pause::*;
@@ -55,6 +57,7 @@ const RETURN_TRIES: u32 = 10;
 const SETTLE_CHECKS: u32 = 3;
 const WATCH_RULE_MOVED_WINDOW_FOR: Duration = Duration::from_secs(2);
 const MOST_PUT_BACKS_OF_RULE_MOVED_WINDOW: u8 = 3;
+const TASKBAR_AS_DES_K_LEFT_IT_FOR: Duration = Duration::from_millis(700);
 const HOLD_FOR: Duration = Duration::from_secs(10);
 const RECLOAKS: u8 = 3;
 const NEW_RETRY: Duration = Duration::from_millis(15);
@@ -181,6 +184,7 @@ struct State {
     spots_read_at_last_check: bool,
     pinned: HashSet<RawWindow>,
     cached_app_names: HashMap<(RawWindow, Pid), String>,
+    taskbar_order: Vec<RawWindow>,
     flashed_while_hidden: HashSet<RawWindow>,
     shown_once_while_rules_exist: HashSet<(RawWindow, Pid)>,
     moved_by_rule: HashMap<RawWindow, RuleMoved>,

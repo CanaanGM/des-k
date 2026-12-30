@@ -11,6 +11,7 @@ mod screen_reader;
 mod settings_file;
 mod shortcuts;
 mod switching;
+mod taskbar_order;
 mod windows_des_k_opens;
 
 use std::time::Duration;

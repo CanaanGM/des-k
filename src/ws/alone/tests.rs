@@ -17,6 +17,7 @@ fn teams_in_every_list_beside_one_hidden_slack() -> State {
     state.spots.insert(9, ("DEL-1".into(), spot(0, 'n')));
     state.pinned.insert(10);
     state.cached_app_names.insert((11, 110), "teams.exe".into());
+    state.taskbar_order.push(16);
     state.flashed_while_hidden.insert(12);
     state.shown_once_while_rules_exist.insert((13, 130));
     state.moved_by_rule.insert(14, rules::RuleMoved { target: "DEL-1".into(), spot: spot(0, 'n'), until: Instant::now(), puts: 0 });
@@ -35,14 +36,14 @@ fn the_sweep_finds_a_listed_app_in_every_list_hidden_ones_top_first_so_nothing_b
     assert_eq!(&found[..3], &[1, 2, 3], "hidden first, top first: {found:?}");
     let mut all = found.clone();
     all.sort();
-    assert_eq!(all, (1..=15).collect::<Vec<_>>());
+    assert_eq!(all, (1..=16).collect::<Vec<_>>());
     assert!(tracked_windows_of_apps_left_alone(&state, slack_or_teams, &alone(&["zoom.exe"])).is_empty());
 }
 
 #[test]
 fn a_dropped_window_is_in_no_list_and_every_other_stays_so_nothing_else_moves_or_shows() {
     let mut state = teams_in_every_list_beside_one_hidden_slack();
-    let gone: HashSet<isize> = (1..=15).collect();
+    let gone: HashSet<isize> = (1..=16).collect();
     forget(&mut state, &gone);
     assert!(tracked(&state).iter().all(|raw| !gone.contains(raw)), "{:?}", tracked(&state));
     assert_eq!(state.monitors["DEL-1"].hidden, vec![vec![100], vec![]]);

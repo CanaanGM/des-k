@@ -24,6 +24,9 @@ What changed in each release, newest first. Downloads are on
   go of a key, such as Win+F, and then ignored your next press of it.
 - **Dragging the indicator saves its place.** In Settings, Indicator, Custom, the card followed the
   mouse on the screen picture, but letting go lost the new place. It now stays where you drop it.
+- **Your taskbar keeps its order.** Taskbar buttons came back from another workspace in the order
+  the windows were stacked, so a button you had dragged moved. des-k now reads the taskbar's order
+  before it leaves a workspace, and adds the buttons back in it.
 
 ## 0.11.0 (2026-12-15)
 

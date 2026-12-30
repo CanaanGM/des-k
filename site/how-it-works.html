@@ -532,7 +532,7 @@ footer .footnote:empty { display: none; }
     <h1>How des-k <em>hides</em> windows on one screen only</h1>
     <p>des-k uses the same Windows feature as Windows' own virtual desktops, but for one screen at a time. This page shows each part and where it lives in the code.</p>
     <div class="pills"><span class="pill">For <b>developers</b></span><span class="pill">Written in <b>Rust</b></span><span class="pill">Plain <b>Win32</b>, no framework</span><span class="pill">Checked against <b>0.10.0</b></span></div>
-    <p class="meta"><span class="chip amber">Draft</span><span>Updated <time datetime="2026-11-28">28 Nov 2026</time></span><span>18 min read</span></p>
+    <p class="meta"><span class="chip amber">Draft</span><span>Updated <time datetime="2026-11-28">28 Nov 2026</time></span><span>19 min read</span></p>
   </header>
   <aside class="related" aria-label="Related"><p class="toc-title">Related</p><ul><li><a href="https://canaangm.github.io/des-k/">The user guide</a></li><li><a href="https://github.com/CanaanGM/des-k">The code on GitHub</a></li><li><a href="https://github.com/CanaanGM/des-k/blob/main/SECURITY.md">SECURITY.md</a></li><li><a href="https://github.com/CanaanGM/des-k/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a></li></ul></aside>
   <main class="sections">
@@ -610,8 +610,9 @@ footer .footnote:empty { display: none; }
     <li>The keyboard thread posts a message to the main thread. It does no slow work itself.</li>
     <li>The main thread asks Windows where the mouse is (<code>GetCursorPos</code>) and which screen that is (<code>MonitorFromPoint</code>).</li>
     <li>It lists the app windows on that screen: <code>EnumWindows</code> for all windows, then <code>MonitorFromWindow</code> for each one.</li>
+    <li>It asks the taskbar thread for the order of that screen's taskbar buttons, and keeps it.</li>
     <li>It cloaks each of them, bottom window first. Each window handle goes into the list of the workspace you leave. Pinned windows are skipped.</li>
-    <li>It shows the windows in the list of the workspace you go to, top window first.</li>
+    <li>It shows the windows in the list of the workspace you go to, top window first. Then it adds their taskbar buttons back, in the order it kept.</li>
     <li>If the focused window was just hidden, focus moves to the top window that is now shown.</li>
     <li>It shows the indicator and writes the layout to <code>state.txt</code>.</li>
   </ol>
@@ -666,6 +667,7 @@ footer .footnote:empty { display: none; }
       <tr><td>Cloak</td><td><code>SetCloak</code>, slot 12</td><td>DWM stops drawing the window. <code>DWMWA_CLOAKED</code> then reads 2 for it.</td></tr>
       <tr><td>Remember</td><td><code>mark</code></td><td>Adds the window to a small list of its own, which the crash handler can always read.</td></tr>
       <tr><td>Taskbar</td><td><code>DeleteTab</code>, <code>AddTab</code></td><td>Removes the taskbar button on hide and adds it back on show. A cloak alone leaves the button.</td></tr>
+      <tr><td>Name the app</td><td><code>GetAppUserModelId</code>, slot 17</td><td>Gives the id Windows groups the window's taskbar button by. des-k uses it only to find the window's button.</td></tr>
     </tbody>
   </table></div>
   <pre data-lang="rust"><code>pub fn hide(&amp;self, hwnd: HWND, hide: bool) -&gt; Result&lt;()&gt; {
@@ -676,6 +678,20 @@ footer .footnote:empty { display: none; }
     }
 }</code></pre>
   <div class="callout watch"><strong>A Windows update can move the slots.</strong><span>So des-k checks the layout before every cloak. If the check fails, it does not call <code>SetCloak</code> at all, and the tray shows a warning that hiding stopped working.</span></div>
+</section>
+
+<section class="card">
+  <p class="kicker">How it works</p>
+  <h2>How does the taskbar keep its order?</h2>
+  <p>A button that comes back goes to the end of the taskbar. So the order in which des-k adds the buttons back is the order you see. Windows has no call that tells a program that order.</p>
+  <p>des-k reads it the way a screen reader would, through UI Automation. Just before a switch hides two or more windows, a thread of its own lists the buttons of that screen's taskbar from left to right. Each button gives its app's id and its label. des-k finds a window's button by the app's id, and by the window's title when one app has several buttons.</p>
+  <ul>
+    <li>The switch waits for that list for at most 100 ms. After that it goes on with the order it knew before.</li>
+    <li>For 700 ms after a switch it does not read at all, since you had no time to drag a button. Flipping through workspaces costs nothing extra.</li>
+    <li>A window it finds no button for, or that you sent to the workspace, comes last.</li>
+    <li>The order lives in memory only. After a restart of des-k, the first trip away reads it again.</li>
+  </ul>
+  <p>Buttons that never left, such as a pinned window's or a Store app's, stay where they are. The ones that come back go after them.</p>
 </section>
 
 <section class="card">
@@ -813,6 +829,7 @@ footer .footnote:empty { display: none; }
       <tr><td>Keyboard (<a href="https://github.com/CanaanGM/des-k/blob/main/src/keys.rs"><code>keys.rs</code></a>)</td><td>Holds the low level keyboard hook. Matches your shortcuts and posts a message.</td><td>Slow work. Windows removes a hook that answers too slowly.</td></tr>
       <tr><td>Touchpad (<a href="https://github.com/CanaanGM/des-k/blob/main/src/touchpad.rs"><code>touchpad.rs</code></a>)</td><td>Reads the touchpad's raw reports, about 125 a second. Recognises a gesture and posts it.</td><td>Runs the gesture's action.</td></tr>
       <tr><td>Backdrop (<a href="https://github.com/CanaanGM/des-k/blob/main/src/backdrop.rs"><code>backdrop.rs</code></a>)</td><td>Draws each workspace's picture behind your desktop icons, and runs the slideshows.</td><td>Touches the window lists.</td></tr>
+      <tr><td>Taskbar (<a href="https://github.com/CanaanGM/des-k/blob/main/src/taskbar.rs"><code>taskbar.rs</code></a>)</td><td>Reads the order of the taskbar's buttons when a switch asks for it. It is a thread of its own so that a slow explorer can't hold up a switch.</td><td>Touches the window lists, or the taskbar.</td></tr>
       <tr><td>Short lived workers</td><td>An update check or an install you clicked in the tray. Reading a wallpaper for the overview.</td><td>Touches the window lists.</td></tr>
     </tbody>
   </table></div>
@@ -947,6 +964,8 @@ footer .footnote:empty { display: none; }
     <tbody>
       <tr><td>Workspaces on each screen</td><td>4, from 2 to 9, for every screen or one screen at a time</td><td><code>workspaces</code> and <code>[workspaces_per_screen]</code> in <code>settings.toml</code></td></tr>
       <tr><td>Retry to cloak a brand new window</td><td>every 15 ms, 66 times (about 1 s)</td><td><code>NEW_RETRY</code>, <code>NEW_TRIES</code> in <code>ws.rs</code></td></tr>
+      <tr><td>Longest wait for the order of the taskbar's buttons</td><td>100 ms</td><td><code>WAIT_FOR_A_READING</code> in <code>taskbar.rs</code></td></tr>
+      <tr><td>No reading of the taskbar after a switch</td><td>700 ms</td><td><code>TASKBAR_AS_DES_K_LEFT_IT_FOR</code> in <code>ws.rs</code></td></tr>
       <tr><td>Wait between two follows on one screen</td><td>1000 ms</td><td><code>FOLLOW_COOLDOWN_MS</code> in <code>ws.rs</code></td></tr>
       <tr><td>Screen check</td><td>once a second</td><td>the timer in <code>main.rs</code></td></tr>
       <tr><td>A screen counts as gone after</td><td>10 checks in a row</td><td><code>GONE_CHECKS</code> in <code>ws.rs</code></td></tr>
@@ -995,6 +1014,7 @@ footer .footnote:empty { display: none; }
       <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/ws/views.rs"><code>ws/views.rs</code></a>, <a href="https://github.com/CanaanGM/des-k/blob/main/src/ws/focus.rs"><code>ws/focus.rs</code></a></td><td>Which windows count, what the finder and the overview list, and focus.</td></tr>
       <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/ws/win.rs"><code>ws/win.rs</code></a></td><td>Every Windows call the workspaces make, each behind a safe wrapper. No other file in <code>ws/</code> has <code>unsafe</code>.</td></tr>
       <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/cloak.rs"><code>cloak.rs</code></a></td><td>Cloak and show one window. The only file that calls the undocumented interface.</td></tr>
+      <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/taskbar.rs"><code>taskbar.rs</code></a>, <a href="https://github.com/CanaanGM/des-k/blob/main/src/ws/buttons.rs"><code>ws/buttons.rs</code></a></td><td>Reading the order of the taskbar's buttons, and adding them back in it.</td></tr>
       <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/keys.rs"><code>keys.rs</code></a></td><td>The keyboard hook and its watch.</td></tr>
       <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/touchpad.rs"><code>touchpad.rs</code></a>, <a href="https://github.com/CanaanGM/des-k/blob/main/src/gestures.rs"><code>gestures.rs</code></a>, <a href="https://github.com/CanaanGM/des-k/blob/main/src/setup.rs"><code>setup.rs</code></a></td><td>Reading the touchpad, what each gesture does, and Windows' own touchpad gestures.</td></tr>
       <tr><td><a href="https://github.com/CanaanGM/des-k/blob/main/src/restore.rs"><code>restore.rs</code></a></td><td>Knowing a window again after a reboot, and reading a monitor's EDID.</td></tr>
@@ -1023,6 +1043,7 @@ footer .footnote:empty { display: none; }
     <tbody>
       <tr><td>A Windows update can stop the hiding</td><td>The shell interface is not documented. des-k checks it before every call and refuses on a mismatch. The tray shows a warning.</td></tr>
       <tr><td>A hidden Store app keeps its taskbar button</td><td>The taskbar ignores <code>DeleteTab</code> for Store apps. A click on the button follows to the app's workspace.</td></tr>
+      <tr><td>A window that stays keeps its taskbar button, and the others come back after it</td><td>Windows adds a button only at the end. This shows with pinned windows, Store apps, and another screen's windows when your taskbar shows every screen's apps.</td></tr>
       <tr><td>A brand new window cannot be cloaked at once</td><td>For a moment the shell has no view for it. des-k tries again for about 1 second.</td></tr>
       <tr><td>The shell can show a window that des-k just hid</td><td>Seen with a new Chrome window. des-k checks that the cloak held, and cloaks a window a rule hid again.</td></tr>
       <tr><td><code>Shift</code> with a numpad digit never matches</td><td>With Num Lock on, Windows turns the digit into a navigation key before the hook sees it.</td></tr>
