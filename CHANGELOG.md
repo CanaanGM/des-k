@@ -18,6 +18,8 @@ What changed in each release, newest first. Downloads are on
   and the shortcuts stopped until you started des-k again.
 - **A shortcut works again on the next press.** At such a moment des-k could also miss that you let
   go of a key, such as Win+F, and then ignored your next press of it.
+- **Dragging the indicator saves its place.** In Settings, Indicator, Custom, the card followed the
+  mouse on the screen picture, but letting go lost the new place. It now stays where you drop it.
 
 ## 0.11.0 (2026-12-15)
 

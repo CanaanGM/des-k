@@ -271,10 +271,15 @@ fn click_released_where_it_was_pressed(w: &mut Win, lp: LPARAM) -> Option<Ctl> {
     (!dragged && was.is_some() && was == now).then_some(was).flatten()
 }
 
-fn on_release(lp: LPARAM) {
+fn take_what_was_dragged_before_releasing_the_mouse_clears_it() -> Option<(f64, f64)> {
+    let dragged = set(|w| w.custom_drag_percent.take()).flatten();
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     unsafe { let _ = ReleaseCapture(); }
-    if let Some(Some((x, y))) = set(|w| w.custom_drag_percent.take()) {
+    dragged
+}
+
+fn on_release(lp: LPARAM) {
+    if let Some((x, y)) = take_what_was_dragged_before_releasing_the_mouse_clears_it() {
         write_the_custom_spot_across_then_down(x, y);
     }
     let click = set(|w| click_released_where_it_was_pressed(w, lp)).flatten();
@@ -435,3 +440,6 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LP
     }
     LRESULT(0)
 }
+
+#[cfg(test)]
+mod tests;
