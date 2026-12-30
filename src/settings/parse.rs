@@ -2,8 +2,8 @@ use super::*;
 
 const TOP_KEYS: &[&str] = &["workspaces", "workspaces_per_screen", "copilot_as_right_ctrl", "follow_activation", "act_on", "jump_back", "fastest", "first_run_seen", "whats_new_seen", "shortcuts", "indicator", "attention", "colors", "names", "wallpaper", "apps", "restore", "overview", "touchpad", "gesture"];
 const SHORTCUT_KEYS: &[&str] = &["previous", "next", "send_previous", "send_next", "send_previous_stay", "send_next_stay", "jump", "send_to", "send_to_stay", "back", "finder", "overview", "pin", "hints", "pause"];
-const INDICATOR_KEYS: &[&str] = &["enabled", "style", "screen_name", "spot", "gap", "x", "y", "hold_ms", "fade_ms", "screens"];
-const SCREEN_KEYS: &[&str] = &["spot", "gap", "x", "y"];
+const INDICATOR_KEYS: &[&str] = &["enabled", "style", "screen_name", "spot", "gap", "x", "y", "size", "hold_ms", "fade_ms", "screens"];
+const SCREEN_KEYS: &[&str] = &["spot", "gap", "x", "y", "size"];
 const ATTENTION_KEYS: &[&str] = &["enabled", "text"];
 const COLORS_KEYS: &[&str] = &["accent", "ws1", "ws2", "ws3", "ws4", "ws5", "ws6", "ws7", "ws8", "ws9"];
 pub(super) const NAMES_KEYS: &[&str] = &["ws1", "ws2", "ws3", "ws4", "ws5", "ws6", "ws7", "ws8", "ws9", "screens"];
@@ -210,6 +210,7 @@ fn read_indicator(t: &Table, s: &mut Settings, warn: &mut Vec<String>) {
         gap: int(t, "gap", "indicator.gap", 0, 400, d.gap as i64, warn) as u32,
         x: percent(t, "x", "indicator.x", d.x, warn),
         y: percent(t, "y", "indicator.y", d.y, warn),
+        size: size(t, "indicator.size", d.size, warn),
     };
     s.indicator_screens = indicator_screens(t, s.indicator_pos, warn);
 }
@@ -494,6 +495,10 @@ fn screen_tables<'a>(t: &'a Table, section: &str, warn: &mut Vec<String>) -> Vec
     list.iter().filter_map(|(id, v)| Some((id, v.as_table()?))).collect()
 }
 
+fn size(t: &Table, name: &str, default: u32, warn: &mut Vec<String>) -> u32 {
+    int(t, "size", name, SIZE_LEAST as i64, SIZE_MOST as i64, default as i64, warn) as u32
+}
+
 fn indicator_screens(t: &Table, d: Pos, warn: &mut Vec<String>) -> BTreeMap<String, PosOverride> {
     let mut out = BTreeMap::new();
     for (id, st) in screen_tables(t, "indicator", warn) {
@@ -504,6 +509,7 @@ fn indicator_screens(t: &Table, d: Pos, warn: &mut Vec<String>) -> BTreeMap<Stri
             gap: only_if_set_and_good(st, "gap", warn, |w| int(st, "gap", &name("gap"), 0, 400, d.gap as i64, w) as u32),
             x: only_if_set_and_good(st, "x", warn, |w| percent(st, "x", &name("x"), d.x, w)),
             y: only_if_set_and_good(st, "y", warn, |w| percent(st, "y", &name("y"), d.y, w)),
+            size: only_if_set_and_good(st, "size", warn, |w| size(st, &name("size"), d.size, w)),
         };
         out.insert(id.clone(), o);
     }

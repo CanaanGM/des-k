@@ -19,7 +19,7 @@ fn what_esc_backs_out_of_or_none_to_close(prompt: Option<&Prompt>, failed_save: 
 
 pub(in crate::settings_page) fn keyboard_stops_and_tops(w: &Win, in_side_list: bool) -> Vec<(Ctl, f32)> {
     let mut out: Vec<(Ctl, f32)> = vec![];
-    let takes_clicks_only = |c: &Ctl| matches!(c, Ctl::ShowTile(..));
+    let takes_clicks_only = |c: &Ctl| matches!(c, Ctl::ShowTile(..) | Ctl::Corner);
     let mut hits: Vec<&Hit> = w.hits.iter().filter(|h| h.ctl.in_side_list() == in_side_list && h.group != IN_OPEN_MENU && !takes_clicks_only(&h.ctl)).collect();
     let banners_first_then_page_order = |h: &&Hit| if h.group == IN_BANNERS { 0 } else { 1 };
     hits.sort_by_key(banners_first_then_page_order);

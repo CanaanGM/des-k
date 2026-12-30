@@ -34,7 +34,7 @@ pub(crate) mod rows;
 use cards::attention::WORDS;
 use cards::colors::Hex;
 use cards::names::NameRow;
-use cards::place::SPOT;
+use cards::place::{SIZE, SPOT, screen_picture::{CornerDrag, ScreenPicture}};
 use cards::wallpaper::{pictures_in_slideshow_folder, ask_for_untried_previews_and_paint_once_ready};
 use cards::{NoteSpec, hand_edit_line};
 use edit_box::{make_box, place_box};
@@ -152,6 +152,7 @@ enum Ctl {
     AppScreen(usize),
     AppX(usize),
     Picture,
+    Corner,
     Spot(usize),
     ShowThere,
     ShowTile(usize, usize),
@@ -172,6 +173,7 @@ impl Ctl {
             Ctl::Hex(k) => Some(k),
             Ctl::Words => Some(WORDS),
             Ctl::Picture | Ctl::Spot(_) => Some(SPOT),
+            Ctl::Corner => Some(SIZE),
             _ => None,
         }
     }
@@ -202,7 +204,7 @@ impl controls::Id for Ctl {
             self,
             Ctl::Toggle(_) | Ctl::Minus(_) | Ctl::Plus(_) | Ctl::Choice(..) | Ctl::Reset(_) | Ctl::WsTile(..) | Ctl::TileAdd(_) | Ctl::TileRemove(_) | Ctl::Forget(_)
                 | Ctl::KeyRow(_) | Ctl::Key(..) | Ctl::KeyX(..) | Ctl::AddKey(_) | Ctl::WinSide(..) | Ctl::Move(_) | Ctl::Picker(_) | Ctl::Item(_) | Ctl::Pad(Pad::ReadOn | Pad::GiveBack)
-                | Ctl::Hex(_) | Ctl::SameAll | Ctl::Picture | Ctl::Spot(_) | Ctl::ShowTile(..) | Ctl::Swatch(_) | Ctl::Words | Ctl::Name(_) | Ctl::NameSame(_)
+                | Ctl::Hex(_) | Ctl::SameAll | Ctl::Picture | Ctl::Corner | Ctl::Spot(_) | Ctl::ShowTile(..) | Ctl::Swatch(_) | Ctl::Words | Ctl::Name(_) | Ctl::NameSame(_)
                 | Ctl::AppAdd | Ctl::AppWs(_) | Ctl::AppScreen(_) | Ctl::AppX(_) | Ctl::WallPick(_) | Ctl::WallSame(_) | Ctl::WallTick(_) | Ctl::WallUse(_)
         )
     }
@@ -359,6 +361,8 @@ struct Win {
     place_screen: Option<String>,
     chooser: Option<(Ctl, Bx, usize)>,
     custom_drag_percent: Option<(f64, f64)>,
+    screen_picture: Option<ScreenPicture>,
+    corner_drag: Option<CornerDrag>,
     pick: Option<ColorPick>,
     picker_anchors: Geo,
     picker_scroll: Option<Ease>,
@@ -406,6 +410,8 @@ fn fresh_win(hwnd: HWND, scale: f32, theme: Theme) -> Win {
         place_screen: None,
         chooser: None,
         custom_drag_percent: None,
+        screen_picture: None,
+        corner_drag: None,
         pick: None,
         picker_anchors: Geo::default(),
         picker_scroll: None,
@@ -442,6 +448,7 @@ struct Out {
     card_tops: Vec<(Card, f32)>,
     narrator_reads: Vec<(Ctl, Node)>,
     picker_anchors: Geo,
+    screen_picture: Option<ScreenPicture>,
 }
 
 type P = controls::P<Ctl>;
@@ -564,7 +571,7 @@ fn compose(c: &mut Canvas, w: &Win) -> Out {
     let s = settings::get();
     let column_w = (w.client_w - COLUMN_X - COLUMN_PAD_RIGHT).min(COLUMN_MAX_W);
     let cx = controls::Ctx { c, hits: vec![], narrator_reads: vec![], read_only: settings::store::parse_error().is_some(), focus: w.focus, hover: w.hover, last_input_was_a_key: w.last_input_was_a_key, group: IN_COLUMN, style: Style::Settings };
-    let mut x = Ctx { cx, w, s: &s, column_w, column_top: 0.0, out: Out { hits: vec![], column_h: 0.0, banners_h: 0.0, section_tops: vec![], card_tops: vec![], narrator_reads: vec![], picker_anchors: Geo::default() } };
+    let mut x = Ctx { cx, w, s: &s, column_w, column_top: 0.0, out: Out { hits: vec![], column_h: 0.0, banners_h: 0.0, section_tops: vec![], card_tops: vec![], narrator_reads: vec![], picker_anchors: Geo::default(), screen_picture: None } };
     let banners_h = x.measured(|c| c.banners());
     x.out.banners_h = banners_h;
     x.column_top = banners_h - w.scroll;
@@ -641,6 +648,7 @@ fn take_layout(w: &mut Win, out: Out) -> bool {
     w.card_tops = out.card_tops;
     w.hits = out.hits;
     w.picker_anchors = out.picker_anchors;
+    w.screen_picture = out.screen_picture;
     if let Some(f) = w.focus
         && !w.hits.iter().any(|h| h.ctl.keyboard_stop() == f)
     {

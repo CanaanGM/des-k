@@ -720,9 +720,11 @@ spot = \"middle\"
 x = 120
 gap = 24
 y = 10
+size = 301
 [indicator.screens.s1]
 spot = \"top\"
 gap = 900
+size = \"big\"
 width = 3
 [colors]
 accent = \"#abc\"
@@ -735,7 +737,7 @@ ws3 = \"blue\"
     assert_eq!(s.accent, Accent::Windows);
     assert_eq!(s.ws_colors[..3], [Some(0x1E2A78), None, None]);
     let keys: Vec<&str> = warn.iter().map(|w| w.split(": ").next().unwrap()).collect();
-    assert_eq!(keys, ["indicator.spot", "indicator.x", "unknown key indicator.screens.\"s1\".width, ignored", "indicator.screens.\"s1\".gap", "colors.accent", "colors.ws3"]);
+    assert_eq!(keys, ["indicator.spot", "indicator.x", "indicator.size", "unknown key indicator.screens.\"s1\".width, ignored", "indicator.screens.\"s1\".gap", "indicator.screens.\"s1\".size", "colors.accent", "colors.ws3"]);
     let (s, warn) = parse("[indicator]
 spot = \"left\"
 screens = 5

@@ -35,7 +35,7 @@ impl Ctx<'_, '_> {
         let mut cap = vec![];
         match &ch.id {
             None => {
-                cap.push(t("The place for every screen without its own."));
+                cap.push(t("The place and size for every screen without its own."));
                 let named: Vec<String> = settings::store::problems()
                     .iter()
                     .filter_map(|p| p.key.strip_prefix("indicator.screens.\"")?.split('"').next().map(String::from))
@@ -48,10 +48,10 @@ impl Ctx<'_, '_> {
             Some(id) => {
                 let has = self.s.indicator_screens.contains_key(id);
                 cap.push(t(match (ch.side, has) {
-                    ("Not plugged in", _) => "Not plugged in. Its place is kept for when it's back.",
-                    ("Unknown screen", _) => "des-k hasn't seen this screen. Its place is kept.",
-                    (_, true) => "This screen has its own place.",
-                    _ => "This screen uses All screens' place.",
+                    ("Not plugged in", _) => "Not plugged in. Its place and size are kept for when it's back.",
+                    ("Unknown screen", _) => "des-k hasn't seen this screen. Its place and size are kept.",
+                    (_, true) => "This screen has its own place or size.",
+                    _ => "This screen uses All screens' place and size.",
                 }));
                 if has {
                     cap.push(P::Link(" Same as all screens".into(), Ctl::SameAll));

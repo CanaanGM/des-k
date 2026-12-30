@@ -1,20 +1,31 @@
 use super::*;
+use crate::indicator::Card;
 use crate::settings_page::choosers::{ScreenChoice, after_a_screen_table_changed, place_screen_choices};
 use crate::settings_page::rows::stepped;
 use super::colors::path_of;
 use super::indicator::show_the_real_indicator_here;
+
+pub(in crate::settings_page) mod screen_picture;
+
+use screen_picture::ScreenPicture;
 
 pub(crate) const SPOT: &str = "indicator.spot";
 
 pub(crate) const GAP: &str = "indicator.gap";
 pub(crate) const ACROSS: &str = "indicator.x";
 pub(crate) const DOWN: &str = "indicator.y";
+pub(crate) const SIZE: &str = "indicator.size";
 pub(in crate::settings_page) const SPOTS_OR_CUSTOM_PAGE_ONLY: &str = "indicator.mode";
-const CARD_IN_THE_PICTURE_SO_IT_READS: (f32, f32) = (52.0, 16.0);
+const PICTURE_MOST: (f32, f32) = (352.0, 300.0);
+const BEZEL: f32 = 4.0;
+const GRIP: f32 = 8.0;
+const GRIP_HELD: f32 = 11.0;
+const GRIP_OUT: f32 = 3.0;
+const GRIP_TAKES_A_PRESS: f32 = 20.0;
 const SPOT_NAMES: [&str; 10] = ["Top left", "Top", "Top right", "Left", "Center", "Right", "Bottom left", "Bottom", "Bottom right", "Custom"];
 
 pub(in crate::settings_page) fn is_place(key: &str) -> bool {
-    matches!(key, SPOT | GAP | ACROSS | DOWN | SPOTS_OR_CUSTOM_PAGE_ONLY)
+    matches!(key, SPOT | GAP | ACROSS | DOWN | SIZE | SPOTS_OR_CUSTOM_PAGE_ONLY)
 }
 
 fn spot_index(spot: settings::Spot) -> usize {
@@ -30,6 +41,7 @@ fn number_of(p: settings::Pos, key: &str) -> f64 {
         "spot" => spot_index(p.spot) as f64,
         "gap" => p.gap as f64,
         "x" => p.x,
+        "size" => p.size as f64,
         _ => p.y,
     }
 }
@@ -39,6 +51,7 @@ fn own_number_of(o: &settings::PosOverride, key: &str) -> Option<f64> {
         "spot" => o.spot.map(|s| spot_index(s) as f64),
         "gap" => o.gap.map(f64::from),
         "x" => o.x,
+        "size" => o.size.map(f64::from),
         _ => o.y,
     }
 }
@@ -65,7 +78,7 @@ pub(crate) fn place_edit(s: &Settings, screen: Option<&str>, key: &str, v: f64) 
     let all = number_of(s.indicator_pos, key);
     let o = s.indicator_screens.get(id);
     let own = o.and_then(|o| own_number_of(o, key));
-    let own_keys = o.map_or(0, |o| [o.spot.is_some(), o.gap.is_some(), o.x.is_some(), o.y.is_some()].iter().filter(|b| **b).count());
+    let own_keys = o.map_or(0, |o| [o.spot.is_some(), o.gap.is_some(), o.x.is_some(), o.y.is_some(), o.size.is_some()].iter().filter(|b| **b).count());
     let follows_all_screens_already = own.is_none();
     let its_last_key_already_holds_v = own == Some(v);
     match () {
@@ -96,6 +109,8 @@ impl Ctx<'_, '_> {
         }
         let id = ch.id.as_deref();
         h += self.place_row(y + h, &ch);
+        self.sep(y + h);
+        h += self.place_stepper_row(SIZE, y + h, &ch);
         self.sep(y + h);
         h += self.place_stepper_row(GAP, y + h, &ch);
         if place_in_use(self.s, id).spot == settings::Spot::Custom {
@@ -152,20 +167,31 @@ impl Ctx<'_, '_> {
         Some(NoteSpec { tone: Tone::Warn, icon: I_WARN, title, lines: vec![P::Mono(p.message.clone()), t(fix)], buttons: vec![], group: IN_COLUMN })
     }
 
+    fn place_as_dragged(&self, id: Option<&str>) -> settings::Pos {
+        let mut pos = place_in_use(self.s, id);
+        if let (Some((x, y)), settings::Spot::Custom) = (self.w.custom_drag_percent, pos.spot) {
+            (pos.x, pos.y) = (x, y);
+        }
+        if let Some(drag) = &self.w.corner_drag {
+            pos.size = drag.size;
+        }
+        pos
+    }
+
     fn place_row(&mut self, y: f32, ch: &ScreenChoice) -> f32 {
         let b = self.cx.c.t.b;
         let id = ch.id.as_deref();
         let na = !self.s.indicator_enabled;
-        let mut pos = place_in_use(self.s, id);
-        if let (Some((x, yy)), settings::Spot::Custom) = (self.w.custom_drag_percent, pos.spot) {
-            (pos.x, pos.y) = (x, yy);
-        }
+        let pos = self.place_as_dragged(id);
         let custom = pos.spot == settings::Spot::Custom;
         let mut cap = vec![t(match pos.spot {
             settings::Spot::Custom => format!("Its center {} % across and {} % down. Click or drag on the screen to move it; Spots goes to the nearest spot.", pos.x.round(), pos.y.round()),
             settings::Spot::Center => "Center. Click a spot on the screen.".to_string(),
             s => format!("{}, {} px from the edges. Click a spot on the screen.", SPOT_NAMES[spot_index(s)], pos.gap),
         })];
+        if !na && !self.cx.read_only {
+            cap.push(t(" Drag the small square at the card's corner to resize it."));
+        }
         if custom && self.custom_card_moved_inward(ch, pos) {
             cap.push(t(" des-k keeps the card inside the screen, so it sits a little further in."));
         }
@@ -175,19 +201,26 @@ impl Ctx<'_, '_> {
         let size = (self.cx.seg_w(&words), 28.0);
         let rh = self.measured(|c| c.row(y, "Place", &cap, size, |_, _, _| {}, note.as_ref()));
         let (full, work, scale, label) = self.shape_and_label(ch);
-        let pw = 352.0;
-        let ph = (pw * (full.bottom - full.top) as f32 / (full.right - full.left).max(1) as f32).clamp(120.0, 300.0);
+        let (full_w, full_h) = ((full.right - full.left).max(1) as f32, (full.bottom - full.top).max(1) as f32);
+        let dip_per_px = ((PICTURE_MOST.0 - 2.0 * BEZEL) / full_w).min((PICTURE_MOST.1 - 2.0 * BEZEL) / full_h);
+        let (pw, ph) = (full_w * dip_per_px + 2.0 * BEZEL, full_h * dip_per_px + 2.0 * BEZEL);
         let (wx, ww) = (COLUMN_X + 16.0, self.column_w - 32.0);
         let wy = y + rh;
         let well_h = 16.0 + ph + 12.0 + 32.0 + 12.0;
         self.cx.c.boxed((wx, wy, ww, well_h), 6.0, b.track, Some(b.line));
-        self.place_picture((wx + (ww - pw) / 2.0, wy + 16.0, pw, ph), (full, work, scale), pos, na);
+        let card = self.sample_card(ch);
+        let at = (wx + (ww - pw) / 2.0, wy + 16.0, pw, ph);
+        let work_area_at = (at.0 + BEZEL + (work.left - full.left) as f32 * dip_per_px, at.1 + BEZEL + (work.top - full.top) as f32 * dip_per_px);
+        let picture = ScreenPicture { work_area_at, dip_per_px, work, screen_scale: scale, usual_dip: self.usual_dip(&card), pos };
+        self.place_picture(at, &picture, &card, na);
+        self.out.screen_picture = Some(picture);
         let help = format!("{} {}", SPOT_NAMES[spot_index(pos.spot)], "Left and Right move it.");
         self.cx.say(Ctl::Picture, UIA_SpinnerControlTypeId, "Place", &help, na || self.cx.read_only, (None, Some(SPOT_NAMES[spot_index(pos.spot)].into())));
         self.cx.say(Ctl::Pick(SPOTS_OR_CUSTOM_PAGE_ONLY), UIA_ComboBoxControlTypeId, "Spots or Custom", "", na || self.cx.read_only, (None, Some(words[custom as usize].into())));
         self.row(y, "Place", &cap, size, |c, x, y| c.cx.seg(x, y, &words, Some(custom as usize), na, |i| Ctl::Choice(SPOTS_OR_CUSTOM_PAGE_ONLY, i), Ctl::Pick(SPOTS_OR_CUSTOM_PAGE_ONLY), None), note.as_ref());
         let by = wy + 16.0 + ph + 12.0;
         let sw = self.cx.btn_w("Show it there", None);
+        let label = if self.w.corner_drag.is_some() { format!("Size {} %", pos.size) } else { label };
         let line = self.cx.c.fit(&label, F::Small, ww - 24.0 - sw - 12.0);
         self.cx.c.text(wx + 12.0, by, 32.0, &line, F::Small, b.tx2);
         let off = na || (ch.id.is_some() && ch.place_in_present.is_none());
@@ -212,6 +245,20 @@ impl Ctx<'_, '_> {
         (full, work, scale, label)
     }
 
+    fn sample_card(&self, ch: &ScreenChoice) -> Card {
+        let here = self.w.pics.page_device.clone().unwrap_or_default();
+        let named = self.w.pics.screens.len() > 1 && self.s.indicator_screen_name;
+        let (count, name) = match &ch.id {
+            Some(id) => (self.s.count_for(id), Some(ch.name.clone())),
+            None => (self.s.most(), self.w.pics.view.names.iter().find(|(d, _)| *d == here).map(|(_, l)| l.clone())),
+        };
+        Card::new(self.active_on(&here).min(count.saturating_sub(1)), count, name.filter(|_| named))
+    }
+
+    fn usual_dip(&self, card: &Card) -> (f32, f32) {
+        crate::indicator::draw_preview(&self.cx.c.measuring(), 0.0, 0.0, self.s.indicator_style, card)
+    }
+
     fn custom_card_moved_inward(&self, ch: &ScreenChoice, pos: settings::Pos) -> bool {
         let view = &self.w.pics.view;
         let p = match &ch.id {
@@ -220,9 +267,8 @@ impl Ctx<'_, '_> {
         };
         let Some(p) = p else { return false };
         let scale = self.w.pics.screens.iter().find(|s| s.device == p.device).map_or(1.0, |s| s.scale as f32 / 100.0);
-        let card = crate::indicator::Card::new(0, ch.id.as_deref().map_or(self.s.most(), |id| self.s.count_for(id)), None);
-        let (cw, chh) = crate::indicator::draw_preview(&self.cx.c.measuring(), 0.0, 0.0, self.s.indicator_style, &card);
-        let (w, h) = ((cw * scale).round() as i32, (chh * scale).round() as i32);
+        let usual_dip = self.usual_dip(&self.sample_card(ch));
+        let (w, h) = crate::indicator::size::px(usual_dip, crate::indicator::size::scale_at_size(scale, pos.size, usual_dip, p.work));
         let (x, y) = crate::indicator::place(p.work, w, h, pos, scale);
         let r = p.work;
         let unclamped_x = r.left as f64 + pos.x / 100.0 * (r.right - r.left) as f64;
@@ -230,42 +276,31 @@ impl Ctx<'_, '_> {
         ((x + w / 2) as f64 - unclamped_x).abs() > 1.5 || ((y + h / 2) as f64 - unclamped_y).abs() > 1.5
     }
 
-    fn place_picture(&mut self, (x, y, pw, ph): Bx, (full, work, scale): (RECT, RECT, f32), pos: settings::Pos, na: bool) {
+    fn place_picture(&mut self, (x, y, pw, ph): Bx, picture: &ScreenPicture, card: &Card, na: bool) {
+        let pos = picture.pos;
         let b = self.cx.c.t.b;
         let hc = self.cx.c.t.hc;
         self.cx.c.fill_rr((x, y, pw, ph), 6.0, op(b.bezel));
-        let (sx, sy, sw, sh) = (x + 4.0, y + 4.0, pw - 8.0, ph - 8.0);
+        let (sx, sy, sw, sh) = (x + BEZEL, y + BEZEL, pw - 2.0 * BEZEL, ph - 2.0 * BEZEL);
         let screen = if hc { b.card } else { mix(b.card, b.tx, 0.12) };
         self.cx.c.fill_rr((sx, sy, sw, sh), 2.0, op(screen));
-        let k = sw / (full.right - full.left).max(1) as f32;
-        let kv = sh / (full.bottom - full.top).max(1) as f32;
-        let wl = sx + (work.left - full.left) as f32 * k;
-        let wt = sy + (work.top - full.top) as f32 * kv;
-        let wr = sx + (work.right - full.left) as f32 * k;
-        let wb = sy + (work.bottom - full.top) as f32 * kv;
+        let (wl, wt, work_w, work_h) = picture.work_box();
+        let (wr, wb) = (wl + work_w, wt + work_h);
         let bar = if hc { b.tx } else { mix(b.card, b.tx, 0.40) };
         for r in [(sx, sy, sw, wt - sy), (sx, wb, sw, sy + sh - wb), (sx, sy, wl - sx, sh), (wr, sy, sx + sw - wr, sh)] {
             if r.2 > 0.5 && r.3 > 0.5 {
                 self.cx.c.fill_rr(r, 0.0, op(bar));
             }
         }
-        let (cw, chh) = CARD_IN_THE_PICTURE_SO_IT_READS;
-        let gap = (pos.gap as f32 * scale * k).max(2.0);
-        let at = |spot: usize| -> (f32, f32) {
-            let (x0, xc, x1) = (wl + gap, (wl + wr - cw) / 2.0, wr - gap - cw);
-            let (y0, yc, y1) = (wt + gap, (wt + wb - chh) / 2.0, wb - gap - chh);
-            let (px, py) = match spot {
-                9 => (wl + pos.x as f32 / 100.0 * (wr - wl) - cw / 2.0, wt + pos.y as f32 / 100.0 * (wb - wt) - chh / 2.0),
-                4 => (xc, yc),
-                s => ([x0, xc, x1][s % 3], [y0, yc, y1][s / 3]),
-            };
-            (px.clamp(wl, (wr - cw).max(wl)), py.clamp(wt, (wb - chh).max(wt)))
-        };
         let chosen = spot_index(pos.spot);
         let custom = chosen == 9;
+        let card_at = picture.card_at(pos);
+        let grip = !na && !self.cx.read_only;
+        if grip {
+            self.cx.hit(Ctl::Corner, picture.grip_box(GRIP_TAKES_A_PRESS, GRIP_OUT), IN_COLUMN);
+        }
         if custom {
-            let (cx, cy) = at(9);
-            let (mx, my) = (cx + cw / 2.0, cy + chh / 2.0);
+            let (mx, my) = (card_at.0 + card_at.2 / 2.0, card_at.1 + card_at.3 / 2.0);
             let line = op(if na { b.tx3 } else { b.tx2 });
             self.cx.c.dash_line((mx, wt), (mx, wb), 1.0, line);
             self.cx.c.dash_line((wl, my), (wr, my), 1.0, line);
@@ -275,28 +310,58 @@ impl Ctx<'_, '_> {
         } else {
             for s in 0..9 {
                 if s != chosen {
-                    let (px, py) = at(s);
-                    self.cx.c.stroke_dash((px, py, cw, chh), 2.0, 1.0, op(if na { b.tx3 } else { b.tx2 }), DashStyleDash);
+                    let never_over_each_other = pos.size.min(settings::SIZE_USUAL);
+                    let there = picture.card_at(settings::Pos { spot: settings::SPOTS[s].1, size: never_over_each_other, ..pos });
+                    self.cx.c.stroke_dash(there, 2.0, 1.0, op(if na { b.tx3 } else { b.tx2 }), DashStyleDash);
                 }
                 let (tw, th) = ((wr - wl) / 3.0, (wb - wt) / 3.0);
                 self.cx.hit(Ctl::Spot(s), (wl + (s % 3) as f32 * tw, wt + (s / 3) as f32 * th, tw, th), IN_COLUMN);
             }
         }
-        let (px, py) = at(chosen);
-        let n = self.s.most();
-        let a = self.active_on(&self.w.pics.page_device.clone().unwrap_or_default()).min(8);
-        let (lit, off) = if na || hc { (b.tx3, b.tx3) } else { (b.ws[a], b.bar_unlit) };
-        self.cx.c.boxed((px, py, cw, chh), 3.0, b.card, Some(if hc { b.tx } else { b.line }));
-        self.cx.c.fill_rr((px + 3.0, py + 3.0, 10.0, 10.0), 2.0, op(lit));
-        for i in 0..n.min(3) {
-            self.cx.c.fill_rr((px + 17.0 + i as f32 * 10.0, py + 6.5, 8.0, 3.0), 1.5, op(if i == 0 { lit } else { off }));
+        self.tiny_indicator(card_at, picture.picture_dip_per_indicator_dip(pos), card, na);
+        self.cx.ring(card_at, 3.0, Ctl::Picture);
+        if grip {
+            let held = self.w.corner_drag.is_some() || self.cx.hovered(Ctl::Corner);
+            let ink = if hc { b.tx } else { b.acc };
+            self.cx.c.boxed(picture.grip_box(if held { GRIP_HELD } else { GRIP }, GRIP_OUT), 2.0, ink, Some(b.card));
         }
-        self.cx.ring((px, py, cw, chh), 3.0, Ctl::Picture);
+    }
+
+    fn tiny_indicator(&mut self, (x, y, w, h): Bx, k: f32, card: &Card, na: bool) {
+        let b = self.cx.c.t.b;
+        let hc = self.cx.c.t.hc;
+        let (lit, off) = if na || hc { (b.tx3, b.tx3) } else { (b.ws[card.active % 9], b.bar_unlit) };
+        let dots = self.s.indicator_style == settings::Style::Dots;
+        self.cx.c.boxed((x, y, w, h), if dots { h / 2.0 } else { 8.0 * k }, b.card, Some(if hc { b.tx } else { b.line }));
+        let name_w = card.screen.as_deref().map(|name| self.cx.c.width(name, F::Bold));
+        let (mut mark_x, mark_y, current_w, other_w, between) = match (dots, name_w) {
+            (true, _) => (16.0, 16.0, 24.0, 8.0, 8.0),
+            (false, Some(_)) => (82.0, 53.0, 28.0, 14.0, 6.0),
+            (false, None) => (82.0, 38.0, 28.0, 14.0, 6.0),
+        };
+        let shape = |left: f32, middle: f32, width: f32, height: f32, color: u32| {
+            let (width, height) = ((width * k).min(w - left * k), (height * k).max(1.0));
+            if width > 0.0 {
+                self.cx.c.fill_rr((x + left * k, y + middle * k - height / 2.0, width, height), (height / 2.0).min(4.0 * k), op(color));
+            }
+        };
+        if !dots {
+            shape(8.0, 38.0, 60.0, 60.0, lit);
+            if let Some(name_w) = name_w {
+                shape(82.0, 27.0, name_w, 8.0, off);
+            }
+        }
+        for i in 0..card.count {
+            let (mark_w, color) = if i == card.active { (current_w, lit) } else { (other_w, off) };
+            shape(mark_x, mark_y, mark_w, if dots || i == card.active { 8.0 } else { 4.0 }, color);
+            mark_x += mark_w + between;
+        }
     }
 
     fn place_stepper_row(&mut self, key: &'static str, y: f32, ch: &ScreenChoice) -> f32 {
-        let pos = place_in_use(self.s, ch.id.as_deref());
+        let pos = self.place_as_dragged(ch.id.as_deref());
         let (title, base, lo, hi, unit) = match key {
+            SIZE => ("Size", "How big it is, in percent of its usual size. 50 to 300 %.", settings::SIZE_LEAST as i64, settings::SIZE_MOST as i64, "%"),
             GAP => ("Distance from the edges", "From the screen's edges, above the taskbar, at 100% scale; des-k scales it with each screen. 0 to 400 px.", 0, 400, "px"),
             ACROSS => ("Across", "Where the card's center sits, from the left edge. 0 to 100 %.", 0, 100, "%"),
             _ => ("Down", "Where the card's center sits, from the top edge. 0 to 100 %.", 0, 100, "%"),
@@ -342,9 +407,13 @@ pub(in crate::settings_page) fn step_place(key: &'static str, up: bool) {
     if key == GAP && matches!(pos.spot, settings::Spot::Center | settings::Spot::Custom) {
         return;
     }
-    let (hi, by) = if key == GAP { (400, 4) } else { (100, 1) };
+    let (lo, hi, by) = match key {
+        GAP => (0, 400, 4),
+        SIZE => (settings::SIZE_LEAST as i64, settings::SIZE_MOST as i64, 5),
+        _ => (0, 100, 1),
+    };
     let v = number_of(pos, key);
-    let n = if v.fract() != 0.0 { if up { v.ceil() } else { v.floor() } } else { stepped(v as i64, 0, hi, by, up) as f64 };
+    let n = if v.fract() != 0.0 { if up { v.ceil() } else { v.floor() } } else { stepped(v as i64, lo, hi, by, up) as f64 };
     if n != v {
         set_place(key, n);
     }

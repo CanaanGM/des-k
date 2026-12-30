@@ -260,6 +260,7 @@ impl Settings {
             ("indicator.gap", self.indicator_pos.gap.to_string()),
             ("indicator.x", self.indicator_pos.x.to_string()),
             ("indicator.y", self.indicator_pos.y.to_string()),
+            ("indicator.size", self.indicator_pos.size.to_string()),
             ("indicator.screens", screens_text(&self.indicator_screens)),
             ("attention.enabled", self.attention_enabled.to_string()),
             ("attention.text", format!("{:?}", self.attention_text)),
@@ -302,7 +303,7 @@ impl Settings {
 fn screens_text(screens: &BTreeMap<String, PosOverride>) -> String {
     let one = |o: &PosOverride| {
         let spot = o.spot.and_then(|s| SPOTS.iter().find(|(_, v)| *v == s)).map(|(w, _)| format!("spot={w}"));
-        let rest = [o.gap.map(|g| format!("gap={g}")), o.x.map(|x| format!("x={x}")), o.y.map(|y| format!("y={y}"))];
+        let rest = [o.gap.map(|g| format!("gap={g}")), o.x.map(|x| format!("x={x}")), o.y.map(|y| format!("y={y}")), o.size.map(|z| format!("size={z}"))];
         std::iter::once(spot).chain(rest).flatten().collect::<Vec<_>>().join(" ")
     };
     let all: Vec<String> = screens.iter().map(|(id, o)| format!("{id}: {}", one(o))).collect();

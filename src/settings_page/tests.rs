@@ -191,7 +191,7 @@ ws3 = \"Research\"
 \"code.exe\" = \"alone\"
 \"ms-teams.exe\" = \"alone\"
 ";
-    let states: [(&str, Option<Section>, Setup); 73] = [
+    let states: [(&str, Option<Section>, Setup); 74] = [
         ("wallpaper-alone-own", Some(Section::Workspaces), |w| {
             settings::store::use_for_test("[wallpaper]\nws1 = \"forest.jpg\"\nws2 = [\"desk.png\", \"dunes.jpg\"]\n[wallpaper.screens.internal]\nws2 = \"forest.jpg\"\n");
             w.pics.view.present.truncate(1);
@@ -379,6 +379,12 @@ ws2 = \"desk.png\"
         ("place-screen", Some(Section::Indicator), |w| {
             settings::store::use_for_test("[indicator]\nspot = \"top-right\"\n[indicator.screens.\"DEL-A0F5-1234\"]\nspot = \"custom\"\nx = 70\ny = 120\n");
             w.place_screen = Some("DEL-A0F5-1234".into());
+            w.scroll = 470.0;
+        }),
+        ("place-size", Some(Section::Indicator), |w| {
+            settings::store::use_for_test("[indicator]\nsize = 80\n[indicator.screens.\"DEL-A0F5-1234\"]\nspot = \"bottom-right\"\nsize = 220\n");
+            w.place_screen = Some("DEL-A0F5-1234".into());
+            w.hover = Some(Ctl::Corner);
             w.scroll = 470.0;
         }),
         ("top", None, |_| {}),

@@ -34,10 +34,19 @@ impl Ctx<'_, '_> {
         let on = self.s.indicator_enabled;
         let sw = self.cx.btn_w("Show", None);
         let py = wy + 16.0 + stage + 12.0;
-        let line = format!("On this screen, which is on workspace {} of {n}.", a + 1);
+        let line = match self.size_on(&here) {
+            settings::SIZE_USUAL => format!("On this screen, which is on workspace {} of {n}.", a + 1),
+            size => format!("On this screen, which is on workspace {} of {n}. Drawn here at its usual size, yours is {size} %.", a + 1),
+        };
+        let line = self.cx.c.fit(&line, F::Small, ww - 24.0 - sw - 12.0);
         self.cx.c.text(wx + 12.0, py, 32.0, &line, F::Small, b.tx2);
         self.cx.button(Ctl::Show, wx + ww - 12.0 - sw, py, "Show", None, !on, 1);
         4.0 + well_h + 14.0
+    }
+
+    fn size_on(&self, device: &str) -> u32 {
+        let screen = self.w.pics.view.present.iter().find(|p| p.device.trim_start_matches(r"\\.\") == device);
+        screen.map_or(self.s.indicator_pos, |p| self.s.indicator_pos_for(&p.id)).size
     }
 
     fn hold_then_fade_line(&mut self, y: f32) -> f32 {

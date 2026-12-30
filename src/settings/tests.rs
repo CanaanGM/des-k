@@ -101,18 +101,20 @@ fn a_screen_table_overrides_only_its_own_keys() {
     let text = "[indicator]
 spot = \"top-right\"
 gap = 10
+size = 150
 [indicator.screens.\"DEL-A1B2-1\"]
 spot = \"custom\"
 x = 80.5
 [indicator.screens.internal]
 gap = 0
+size = 50
 ";
     let (s, warn) = parse(text);
     assert!(warn.is_empty(), "{warn:?}");
-    let d = Pos { spot: Spot::TopRight, gap: 10, x: 50.0, y: 50.0 };
+    let d = Pos { spot: Spot::TopRight, gap: 10, x: 50.0, y: 50.0, size: 150 };
     assert_eq!(s.indicator_pos, d);
     assert_eq!(s.indicator_pos_for("DEL-A1B2-1"), Pos { spot: Spot::Custom, x: 80.5, ..d });
-    assert_eq!(s.indicator_pos_for("internal"), Pos { gap: 0, ..d });
+    assert_eq!(s.indicator_pos_for("internal"), Pos { gap: 0, size: 50, ..d });
     assert_eq!(s.indicator_pos_for("LG-unplugged"), d);
 }
 

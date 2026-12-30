@@ -45,7 +45,7 @@ pub(super) fn act(ctl: Ctl) {
         Ctl::Reset(key) if key == ACCENT || ws_index(key).is_some() => reset_color(key),
         Ctl::Reset(key) if is_place(key) => reset_place(key),
         Ctl::Reset(WORDS) => commit(Edit::Remove(path_of(WORDS)), "Popup words"),
-        Ctl::Hex(_) | Ctl::Words | Ctl::Name(_) | Ctl::Picture | Ctl::ScreenItem(BETWEEN_MENU_LINES) => {}
+        Ctl::Hex(_) | Ctl::Words | Ctl::Name(_) | Ctl::Picture | Ctl::Corner | Ctl::ScreenItem(BETWEEN_MENU_LINES) => {}
         Ctl::NameSame(k) => same_name(k),
         Ctl::Spot(i) => set_place(SPOT, i as f64),
         Ctl::Screens | Ctl::NameScreens | Ctl::WallScreens | Ctl::WallPick(_) | Ctl::AppAdd | Ctl::AppWs(_) | Ctl::AppScreen(_) => open_chooser(ctl),

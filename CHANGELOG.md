@@ -12,6 +12,10 @@ What changed in each release, newest first. Downloads are on
   Each screen keeps 2 to 9 workspaces, so a drag that would break that is refused with a note.
 - **The number and name under a tile are part of the tile.** A click there now switches to that
   workspace. It used to close the overview.
+- **Make the indicator bigger or smaller.** In Settings, Indicator, drag the small square at the
+  card's corner on the screen picture, or use **Size** below it: 50 to 300 percent, for every
+  screen or for one. The picture now shows the indicator at its true size next to the screen. It
+  stays the size you know until you change it (`[indicator] size`).
 - **Switching while another program is busy with the keyboard no longer ends des-k.** With the
   Copilot key set to act as Right Ctrl, a second key could end des-k in the middle of a switch, if
   another program was slow to pass keys on or typed at that moment. Every hidden window came back,
