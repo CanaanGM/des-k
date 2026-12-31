@@ -34,10 +34,14 @@ fn a_part_painted_alone_matches_the_whole_paint_so_partial_repaints_are_safe() {
     let marks = Marks { selected: Some(code), hovered: Some(web), hovered_tile: Some(2), bar: Some(Bar::Keys), ..Marks::default() };
     let (w, h) = screen.size();
     let whole = pixels(&screen, &marks, LIGHT, (w, h), (0, 0));
+    let dragged_tile = Marks { dragged_tile: Some(2), aim: Some(Aim::Gap(4)), bar: Some(Bar::DragWorkspace), ..Marks::default() };
     let hover_mark_tile_ring_and_bar = [screen.ring_and_label_rect(web).unwrap(), screen.tile_ring(2).unwrap(), screen.bar_strip()];
-    for part in hover_mark_tile_ring_and_bar {
+    let whole_while_dragging = pixels(&screen, &dragged_tile, LIGHT, (w, h), (0, 0));
+    let hovering = hover_mark_tile_ring_and_bar.map(|part| (part, &marks, &whole));
+    let dragging = [screen.tile_ring(2).unwrap(), grow(screen.gap_mark(4).unwrap(), 1), screen.bar_strip()].map(|part| (part, &dragged_tile, &whole_while_dragging));
+    for (part, marks, whole) in hovering.into_iter().chain(dragging) {
         let (part_w, part_h) = (part.right - part.left, part.bottom - part.top);
-        let alone = pixels(&screen, &marks, LIGHT, (part_w, part_h), (part.left, part.top));
+        let alone = pixels(&screen, marks, LIGHT, (part_w, part_h), (part.left, part.top));
         for y in 0..part_h {
             for x in 0..part_w {
                 let (a, b) = (alone[(y * part_w + x) as usize], whole[((part.top + y) * w + part.left + x) as usize]);

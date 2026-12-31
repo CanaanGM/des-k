@@ -24,20 +24,22 @@ use crate::settings::{self, Animation, Labels, Pick, Settings};
 use crate::ui::{self, Theme, canvas::{Bx, Canvas}, color::{alpha, mix, op}, fonts::F};
 use crate::uia::{self, Node, Tree};
 use crate::wallpaper::{self, Face};
-use crate::ws::{self, moves::Miss};
+use crate::ws::{self, moves::Miss, rearrange::Rearrange};
 
 mod anim;
 mod drag;
 mod draw;
 mod layout;
+mod note;
 mod switching;
 
 use anim::{Leaving, animation_tick, fade_in_step, leave};
 use drag::{Drag, Stage, aim_rects, cancel_drag, capture_lost, close_button_wndproc, drag_move, hover_changed, on_double_click, on_middle_click, on_press, on_release, track_hover};
 use draw::{Marks, paint, paint_close_button};
-use layout::{Screen, bar_words, grow, nearest, tab_step, top_left, window_words};
+use layout::{Screen, Tile, bar_words, grow, nearest, tab_step, top_left, window_words};
+use note::{Note, NoteWords, close_note};
 pub use switching::{show_workspace, step_workspace};
-use switching::{show_and_close, show_and_stay_open};
+use switching::{rebuild_after_rearranging, show_and_close, show_and_stay_open};
 
 const CLASS: PCWSTR = w!("des-k-overview");
 const CLOSE_CLASS: PCWSTR = w!("des-k-overview-close");
@@ -93,47 +95,18 @@ const BAR_H: f32 = 40.0;
 const BAR_ABOVE_BOTTOM: f32 = 12.0;
 const BAR_PAD: f32 = 16.0;
 const BAR_GAP: f32 = 20.0;
+const GAP_MARK_W: f32 = 4.0;
+const GAP_MARK_ABOVE_TILE: f32 = 12.0;
+const GAP_MARK_BELOW_TILE: f32 = 4.0;
+const TILE_GHOST_BELOW_CURSOR: f32 = 12.0;
 const SHADOW_DOWN: f32 = 8.0;
 const SHADOW_BLUR: f32 = 24.0;
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Note {
-    CantMove,
-    CantCloseAdmin,
-    CantClose,
-    DidntClose,
-}
-
-struct NoteWords {
-    icon: &'static str,
-    line: &'static str,
-    under: &'static str,
-    warns: bool,
-}
-
-fn note_words(icon: &'static str, line: &'static str, under: &'static str, warns: bool) -> NoteWords {
-    NoteWords { icon, line, under, warns }
-}
-
-impl Note {
-    fn words(self) -> NoteWords {
-        match self {
-            Note::CantMove => note_words("\u{E7BA}", "Can't move this window", "It stays where it was.", true),
-            Note::CantCloseAdmin => note_words("\u{E7BA}", "Can't close an admin window", "It stays open.", true),
-            Note::CantClose => note_words("\u{E7BA}", "Can't close this window", "It stays open.", true),
-            Note::DidntClose => note_words("\u{E946}", "A window didn't close", "It may be asking you something. Enter goes to it.", false),
-        }
-    }
-}
-
-fn close_note(error: &windows::core::Error) -> Note {
-    if error.code() == ERROR_ACCESS_DENIED.to_hresult() { Note::CantCloseAdmin } else { Note::CantClose }
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Bar {
     Keys,
     Drag,
+    DragWorkspace,
     Note(Note),
 }
 
@@ -206,12 +179,21 @@ impl Session {
         self.drag.as_ref().filter(|drag| matches!(drag.stage, Stage::Moving(_)))
     }
 
+    fn dragged_workspace(&self) -> Option<(&Screen, &Tile)> {
+        let drag = self.drag.as_ref()?;
+        self.screens.iter().find_map(|screen| Some((screen, screen.tiles.get(drag.dragged_tile_on(screen)?)?)))
+    }
+
     fn bar(&self, i: usize) -> Option<Bar> {
         let screen = self.screens.get(i)?;
         if let Some(note) = screen.note {
             return Some(Bar::Note(note));
         }
-        (i == self.selected.screen).then(|| if self.moving().is_some() { Bar::Drag } else { Bar::Keys })
+        (i == self.selected.screen).then(|| match self.moving() {
+            Some(drag) if drag.window().is_none() => Bar::DragWorkspace,
+            Some(_) => Bar::Drag,
+            None => Bar::Keys,
+        })
     }
 
     fn marks(&self, i: usize) -> Marks {
@@ -222,7 +204,8 @@ impl Session {
         Marks {
             hovered: on_this_popup(self.hovered),
             selected: if chosen_ring_hides_while_moving { None } else { on_this_popup(self.selection()) },
-            dragged: moving.filter(|drag| drag.home.device == screen.device).map(|drag| drag.window),
+            dragged: moving.filter(|drag| drag.home.device == screen.device).and_then(Drag::window),
+            dragged_tile: moving.and_then(|drag| drag.dragged_tile_on(screen)),
             aim: moving.and_then(|drag| drag.would_drop_on).filter(|(k, _)| *k == i).map(|(_, aim)| aim),
             hovered_tile: self.hovered_tile.filter(|(popup, _)| *popup == screen.popup).map(|(_, tile)| tile),
             bar: self.bar(i),
@@ -239,9 +222,11 @@ impl Session {
         }
         if let Some(drag) = &self.drag {
             for screen in self.screens.iter().filter(|screen| screen.device == drag.home.device) {
-                if let Some(rect) = screen.ring_and_label_rect(drag.window).or_else(|| screen.all_previews().find(|slot| slot.hwnd == drag.window).map(|slot| grow(slot.rect, 1))) {
-                    out.push((screen.popup, rect));
-                }
+                let rect = match drag.window() {
+                    Some(window) => screen.ring_and_label_rect(window).or_else(|| screen.all_previews().find(|slot| slot.hwnd == window).map(|slot| grow(slot.rect, 1))),
+                    None => screen.tile_ring(drag.home.workspace),
+                };
+                out.extend(rect.map(|rect| (screen.popup, rect)));
             }
             if let Some((k, aim)) = drag.would_drop_on {
                 out.extend(aim_rects(&self.screens[k], aim).into_iter().map(|rect| (self.screens[k].popup, rect)));
@@ -255,6 +240,7 @@ thread_local! {
     static CLASSES_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
+    static STAYS_OPEN_WHILE_IT_REARRANGES: Cell<bool> = const { Cell::new(false) };
     static CLOSE_BUTTON_HOT: Cell<bool> = const { Cell::new(false) };
     static NARRATOR_LAST_HEARD: RefCell<Option<(usize, isize, String)>> = const { RefCell::new(None) };
 }
@@ -455,6 +441,12 @@ fn give_focus_back(came_from: HWND) {
     let to = if came_from_is_open { came_from } else { unsafe { GetShellWindow() } };
     // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     let _ = unsafe { SetForegroundWindow(to) };
+}
+
+pub fn close_since_it_is_drawn_for_the_old_settings() {
+    if !STAYS_OPEN_WHILE_IT_REARRANGES.get() {
+        close(true);
+    }
 }
 
 pub fn close(give_back: bool) {

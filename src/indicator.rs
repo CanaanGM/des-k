@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::*,
@@ -10,7 +11,9 @@ use windows::Win32::{
 use windows::core::w;
 
 use crate::settings::{self, Pos, Spot, Style};
-use crate::ui::{self, Theme, canvas::Canvas, color::{mix, op}, fonts::F};
+use crate::ui::{self, Theme, canvas::Canvas, color::{mix, op}, fonts::{F, Fonts}};
+
+pub(crate) mod size;
 
 pub const CLASS: windows::core::PCWSTR = w!("des-k-indicator");
 pub const WM_DISPLAY_CHANGED: u32 = WM_APP + 1;
@@ -79,6 +82,7 @@ struct Shown {
     card: Card,
     style: Style,
     scale: f32,
+    fonts: Rc<Fonts>,
     theme: Theme,
 }
 
@@ -458,8 +462,7 @@ fn paint(hwnd: HWND) {
     ui::get(&SHOWN, "indicator paint", |shown| {
         ui::canvas::buffered(dc, 0, 0, client.right, client.bottom, |back| {
             fill(back, &client, shown.theme.b.card);
-            let fonts = ui::fonts::fonts(shown.scale);
-            draw(&Canvas::new(back, true, shown.scale, shown.theme, &fonts), 0.0, 0.0, shown.style, &shown.card, false);
+            draw(&Canvas::new(back, true, shown.scale, shown.theme, &shown.fonts), 0.0, 0.0, shown.style, &shown.card, false);
         });
     });
     // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
@@ -600,11 +603,10 @@ fn scale_of(mon: HMONITOR) -> f32 {
     dpi_x as f32 / 96.0
 }
 
-fn measured(style: Style, card: &Card, scale: f32, theme: Theme) -> (f32, f32) {
-    let fonts = ui::fonts::fonts(scale);
+fn measured(style: Style, card: &Card, scale: f32, theme: Theme, fonts: &Fonts) -> (f32, f32) {
     // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     let screen = unsafe { GetDC(None) };
-    let size = draw(&Canvas::new(screen, false, scale, theme, &fonts), 0.0, 0.0, style, card, false);
+    let size = draw(&Canvas::new(screen, false, scale, theme, fonts), 0.0, 0.0, style, card, false);
     // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     unsafe { ReleaseDC(None, screen) };
     size
@@ -627,23 +629,22 @@ pub fn show(mon: HMONITOR, card: Card) {
     let style = settings.indicator_style;
     let card = styled(card, style);
     let theme = ui::system_theme();
-    let scale = scale_of(mon);
-    let (w, ht) = measured(style, &card, scale, theme);
-    let (w, ht) = ((w * scale).ceil() as i32, (ht * scale).ceil() as i32);
+    let (screen_scale, work) = (scale_of(mon), work_area(mon));
+    let pos = settings.indicator_pos_for(&card.screen_id);
+    let (scale, fonts, (w, ht)) = size::scale_fonts_and_px(style, &card, screen_scale, pos.size, work, theme);
 
     let hold = hold_for(&card.lines, settings.hold_ms);
     let full = (theme.b.popup_opacity * 255.0).round() as u8;
     ALPHA_LOST_PER_TICK.set(alpha_lost_per_tick(full, settings.fade_ms));
     ALPHA.set(full);
     let text = spoken(&card, style);
-    let pos = settings.indicator_pos_for(&card.screen_id);
-    let stored = SHOWN.with(|shown| shown.try_borrow_mut().map(|mut shown| *shown = Some(Shown { card, style, scale, theme })).is_ok());
+    let stored = SHOWN.with(|shown| shown.try_borrow_mut().map(|mut shown| *shown = Some(Shown { card, style, scale, fonts, theme })).is_ok());
     if !stored {
         return warn!("indicator: skipped, a message came back in while the card was painted");
     }
     let _ = NARRATOR_TEXT.with(|narrator| narrator.try_borrow_mut().map(|mut narrator| *narrator = text.clone()));
     crate::uia::let_go(h);
-    let (x, y) = place(work_area(mon), w, ht, pos, scale);
+    let (x, y) = place(work, w, ht, pos, screen_scale);
     ui::border(h, theme.b.popup_edge);
     // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     unsafe {
@@ -691,7 +692,7 @@ pub(crate) fn place(work: RECT, w: i32, h: i32, pos: Pos, scale: f32) -> (i32, i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{DARK, LIGHT, Theme, fonts::Fonts};
+    use crate::ui::{DARK, LIGHT};
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
 

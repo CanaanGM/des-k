@@ -49,18 +49,6 @@ fn why_it_cant_show(p: &Pick, problem: crate::wallpaper::Problem) -> &'static st
     }
 }
 
-fn as_the_file_holds_it(p: &Pick) -> toml_edit::Value {
-    match p {
-        Pick::None => "".into(),
-        Pick::Picture(f) | Pick::Folder(f) => f.as_str().into(),
-        Pick::Set(v) => {
-            let mut list: toml_edit::Array = v.iter().map(String::as_str).collect();
-            list.fmt();
-            list.into()
-        }
-    }
-}
-
 pub(in crate::settings_page) fn wall_path(screen: Option<&str>, k: usize) -> Vec<String> {
     let key = format!("ws{}", k + 1);
     match screen {
@@ -86,14 +74,14 @@ pub(crate) fn wall_edit(s: &Settings, screen: Option<&str>, k: usize, pick: &Pic
                 let every_screens_own_too = s.wallpaper_screens.iter().filter(|(_, o)| o[k].is_some()).map(|(id, _)| Edit::Remove(wall_path(Some(id), k)));
                 (!all.is_empty()).then_some(Edit::Remove(path)).into_iter().chain(every_screens_own_too).reduce(|a, b| Edit::Pair(Box::new(a), Box::new(b)))
             }
-            _ => (key != all).then(|| Edit::At(path, as_the_file_holds_it(pick))),
+            _ => (key != all).then(|| Edit::At(path, pick.as_the_file_holds_it())),
         };
     };
     let own = s.wallpaper_screens.get(id).and_then(|a| a[k].as_ref().map(Pick::key));
     match own {
         _ if key == all => own.is_some().then_some(Edit::Remove(path)),
         Some(o) if o == key => None,
-        _ => Some(Edit::At(path, as_the_file_holds_it(pick))),
+        _ => Some(Edit::At(path, pick.as_the_file_holds_it())),
     }
 }
 

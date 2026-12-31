@@ -152,6 +152,7 @@ pub(super) fn tracked(state: &State) -> Vec<isize> {
     all.extend(state.spots.keys());
     all.extend(&state.pinned);
     all.extend(state.cached_app_names.keys().map(|&(raw, _)| raw));
+    all.extend(&state.taskbar_order);
     all.extend(&state.flashed_while_hidden);
     all.extend(state.shown_once_while_rules_exist.iter().map(|&(raw, _)| raw));
     all.extend(state.moved_by_rule.keys());
@@ -178,6 +179,7 @@ pub(super) fn forget(state: &mut State, gone: &HashSet<isize>) {
     state.spots.retain(|raw, _| keep(raw));
     state.pinned.retain(keep);
     state.cached_app_names.retain(|(raw, _), _| keep(raw));
+    state.taskbar_order.retain(keep);
     state.flashed_while_hidden.retain(keep);
     state.shown_once_while_rules_exist.retain(|(raw, _)| keep(raw));
     state.moved_by_rule.retain(|raw, _| keep(raw));

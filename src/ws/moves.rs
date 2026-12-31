@@ -124,6 +124,7 @@ fn unpin_and_claim_sent(state: &mut State, plan: &Send) -> bool {
         info!("send: {} unpinned, it goes to one workspace", plan.app);
     }
     claim(state, plan.raw, "you sent it");
+    comes_last_on_the_taskbar(state, plan.raw);
     unpinned
 }
 
@@ -268,6 +269,7 @@ pub(super) fn show_on(hwnd: HWND, device: &str, activate: bool, asked_by: &str) 
         state.monitors.get_mut(id).expect("found above").hidden[*workspace].retain(|&listed| listed != raw);
     }
     claim(&mut state, raw, &format!("you brought it to {device}"));
+    comes_last_on_the_taskbar(&mut state, raw);
     land(hwnd);
     info!("{asked_by}: brought {app} to {device}");
     save(&mut state);
@@ -355,6 +357,7 @@ pub fn place(hwnd: HWND, device: &str, workspace: usize) -> Result<(), Miss> {
         info!("overview: {app} unpinned, it goes to one workspace");
     }
     claim(&mut state, raw, "you dropped it on a workspace");
+    comes_last_on_the_taskbar(&mut state, raw);
     info!("overview: {app} -> {device} workspace {}/{count}, hidden", workspace + 1);
     save(&mut state);
     Ok(())

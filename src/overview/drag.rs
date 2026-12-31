@@ -1,6 +1,6 @@
 use super::*;
-use super::draw::paint_close_button;
-use super::layout::{Hit, LivePreview, Screen, inside, live_preview};
+use super::draw::{paint_close_button, paint_ghost};
+use super::layout::{Hit, LivePreview, Screen, Slot, inside, intersect, live_preview, place_in};
 
 const DRAGGED_OPACITY: u8 = 102;
 
@@ -8,19 +8,29 @@ const DRAGGED_OPACITY: u8 = 102;
 pub(super) enum Aim {
     Tile(usize),
     Spread,
+    Gap(usize),
 }
 
-pub(super) struct Ghost {
-    popup: HWND,
-    size: (i32, i32),
+struct WindowPicture {
     window_size: (i32, i32),
     tile_sized: bool,
     preview: Option<LivePreview>,
 }
 
+enum Picture {
+    Window(WindowPicture),
+    Workspace { _minis: Vec<LivePreview> },
+}
+
+pub(super) struct Ghost {
+    popup: HWND,
+    size: (i32, i32),
+    picture: Option<Picture>,
+}
+
 impl Drop for Ghost {
     fn drop(&mut self) {
-        self.preview = None;
+        self.picture = None;
         // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
         unsafe { let _ = DestroyWindow(self.popup); }
     }
@@ -36,38 +46,87 @@ pub(super) enum Stage {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Cargo {
+    Window(HWND),
+    WholeWorkspace,
+}
+
 #[derive(Clone)]
-pub(super) struct WindowHome {
+pub(super) struct Home {
     pub(super) device: String,
     pub(super) workspace: usize,
 }
 
 pub(super) struct Drag {
-    pub(super) window: HWND,
-    pub(super) home: WindowHome,
+    pub(super) cargo: Cargo,
+    pub(super) home: Home,
     pub(super) pressed_at_on_screen: POINT,
     pub(super) pressed_screen_scale: f32,
     pub(super) stage: Stage,
     pub(super) would_drop_on: Option<(usize, Aim)>,
 }
 
+impl Drag {
+    pub(super) fn window(&self) -> Option<HWND> {
+        match self.cargo {
+            Cargo::Window(window) => Some(window),
+            Cargo::WholeWorkspace => None,
+        }
+    }
+
+    pub(super) fn dragged_tile_on(&self, screen: &Screen) -> Option<usize> {
+        (self.cargo == Cargo::WholeWorkspace && self.home.device == screen.device).then_some(self.home.workspace)
+    }
+
+    pub(super) fn carries(&self, screen: &Screen, workspace: usize, slot: &Slot) -> bool {
+        match self.cargo {
+            Cargo::Window(window) => slot.hwnd == window,
+            Cargo::WholeWorkspace => !slot.pinned && self.dragged_tile_on(screen) == Some(workspace),
+        }
+    }
+}
+
 pub(super) fn aim_rects(screen: &Screen, aim: Aim) -> Vec<RECT> {
     match aim {
         Aim::Tile(i) => screen.tile_ring(i).into_iter().collect(),
         Aim::Spread => screen.spread_aim_ring_sides().to_vec(),
+        Aim::Gap(gap) => screen.gap_mark(gap).map(|mark| grow(mark, 1)).into_iter().collect(),
     }
 }
 
-fn drag_ghost(source: HWND, scale: f32) -> Option<Ghost> {
-    let real = ws::screens::real_rect(source);
-    let window_size = ((real.right - real.left).max(1), (real.bottom - real.top).max(1));
-    let (w, h) = ghost_size(window_size, (GHOST_W * scale).round() as i32);
+fn ghost_popup((w, h): (i32, i32)) -> Option<HWND> {
     let popup = ui::popup(GHOST_CLASS, Some(ghost_wndproc), WS_EX_TOPMOST | WS_EX_NOACTIVATE, false)?;
     ui::border(popup, ui::theme().b.tx);
     // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     unsafe { let _ = SetWindowPos(popup, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
+    Some(popup)
+}
+
+fn window_ghost(source: HWND, scale: f32) -> Option<Ghost> {
+    let real = ws::screens::real_rect(source);
+    let window_size = ((real.right - real.left).max(1), (real.bottom - real.top).max(1));
+    let (w, h) = ghost_size(window_size, (GHOST_W * scale).round() as i32);
+    let popup = ghost_popup((w, h))?;
     let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    Some(Ghost { popup, size: (w, h), window_size, tile_sized: false, preview: live_preview(popup, source, full, full) })
+    let picture = WindowPicture { window_size, tile_sized: false, preview: live_preview(popup, source, full, full) };
+    Some(Ghost { popup, size: (w, h), picture: Some(Picture::Window(picture)) })
+}
+
+fn workspace_ghost(home: &Home) -> Option<Ghost> {
+    let (size, monitor_rect, back_to_front) = SESSION.with_borrow(|session| {
+        let screen = session.as_ref()?.screens.iter().find(|screen| screen.device == home.device)?;
+        let minis = &screen.tiles.get(home.workspace)?.minis_back_to_front;
+        let live: Vec<HWND> = minis.iter().filter(|mini| !mini.pinned && !mini.shown_as_card).map(|mini| mini.hwnd).collect();
+        Some((screen.tile_size(), screen.monitor_rect, live))
+    })?;
+    let popup = ghost_popup(size)?;
+    let tile = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
+    let minis = back_to_front.into_iter().filter_map(|window| {
+        let full = place_in(ws::screens::real_rect(window), monitor_rect, tile);
+        live_preview(popup, window, full, intersect(full, tile)?)
+    });
+    Some(Ghost { popup, size, picture: Some(Picture::Workspace { _minis: minis.collect() }) })
 }
 
 fn hit_on_screen(popup: HWND, point: POINT) -> Option<(String, usize, Hit)> {
@@ -100,18 +159,23 @@ pub(super) fn on_middle_click(popup: HWND, point: POINT) {
     }
 }
 
+pub(super) fn cargo_under(screen: &Screen, point: POINT) -> Option<(Cargo, usize)> {
+    match screen.hit(point) {
+        Hit::SpreadWindow(window) => Some((Cargo::Window(window), screen.shown)),
+        Hit::Mini { tile, window } => Some((Cargo::Window(window), tile)),
+        Hit::Tile(tile) => Some((Cargo::WholeWorkspace, tile)),
+        Hit::Background => None,
+    }
+}
+
 pub(super) fn on_press(popup: HWND, point: POINT) {
     let pressed_at_on_screen = cursor();
     let started = SESSION.with_borrow_mut(|session| {
         let session = session.as_mut()?;
         let screen = session.screens.iter().find(|screen| screen.popup == popup)?;
-        let (window, workspace) = match screen.hit(point) {
-            Hit::SpreadWindow(window) => (window, screen.shown),
-            Hit::Mini { tile, window } => (window, tile),
-            _ => return None,
-        };
-        let home = WindowHome { device: screen.device.clone(), workspace };
-        session.drag = Some(Drag { window, home, pressed_at_on_screen, pressed_screen_scale: screen.scale, stage: Stage::StillAClick, would_drop_on: None });
+        let (cargo, workspace) = cargo_under(screen, point)?;
+        let home = Home { device: screen.device.clone(), workspace };
+        session.drag = Some(Drag { cargo, home, pressed_at_on_screen, pressed_screen_scale: screen.scale, stage: Stage::StillAClick, would_drop_on: None });
         Some(())
     });
     if started.is_some() {
@@ -120,14 +184,23 @@ pub(super) fn on_press(popup: HWND, point: POINT) {
     }
 }
 
-pub(super) fn dim_dragged_preview(window: HWND, dim: bool) {
-    let opacity = if dim && !ui::theme().hc { DRAGGED_OPACITY } else { 255 };
+fn dim_dragged_previews() {
+    if ui::theme().hc {
+        return;
+    }
     SESSION.with_borrow(|session| {
-        for screen in session.iter().flat_map(|session| &session.screens) {
-            for preview in screen.all_previews().filter(|slot| slot.hwnd == window).filter_map(|slot| slot.preview.as_ref()) {
-                preview.set_opacity(opacity);
-            }
+        let Some((session, drag)) = session.as_ref().and_then(|session| Some((session, session.drag.as_ref()?))) else { return };
+        for screen in &session.screens {
+            let carried = screen.previews_by_workspace().filter(|(workspace, slot)| drag.carries(screen, *workspace, slot));
+            carried.filter_map(|(_, slot)| slot.preview.as_ref()).for_each(|preview| preview.set_opacity(DRAGGED_OPACITY));
         }
+    });
+}
+
+fn undim_previews() {
+    SESSION.with_borrow(|session| {
+        let screens = session.iter().flat_map(|session| &session.screens);
+        screens.flat_map(Screen::all_previews).filter_map(|slot| slot.preview.as_ref()).for_each(|preview| preview.set_opacity(255));
     });
 }
 
@@ -137,21 +210,27 @@ struct Pointed {
     over_band: bool,
 }
 
-fn pointed_at(session: &Session, point: POINT, home: &WindowHome) -> Option<Pointed> {
+fn pointed_at(session: &Session, point: POINT, drag: &Drag) -> Option<Pointed> {
     let i = session.screens.iter().position(|screen| inside(&screen.monitor_rect, point))?;
     let screen = &session.screens[i];
     let local = POINT { x: point.x - screen.monitor_rect.left, y: point.y - screen.monitor_rect.top };
-    let is_home = |workspace: usize| (screen.device.as_str(), workspace) == (home.device.as_str(), home.workspace);
-    let aim = match screen.tiles.iter().position(|tile| inside(&tile.rect, local)) {
-        Some(tile) => (!is_home(tile)).then_some(Aim::Tile(tile)),
-        None => (inside(&screen.spread_area(), local) && !is_home(screen.shown)).then_some(Aim::Spread),
+    let is_home = |workspace: usize| (screen.device.as_str(), workspace) == (drag.home.device.as_str(), drag.home.workspace);
+    let aim = match (drag.cargo, screen.tile_at(local)) {
+        (Cargo::WholeWorkspace, _) => screen.gap_at(local).filter(|&gap| would_land(&session.screens, &drag.home, &screen.device, gap)).map(Aim::Gap),
+        (Cargo::Window(_), Some(tile)) => (!is_home(tile)).then_some(Aim::Tile(tile)),
+        (Cargo::Window(_), None) => (inside(&screen.spread_area(), local) && !is_home(screen.shown)).then_some(Aim::Spread),
     };
     Some(Pointed { screen: i, aim, over_band: local.y < screen.band_h() })
 }
 
+pub(super) fn would_land(screens: &[Screen], home: &Home, device: &str, gap: usize) -> bool {
+    let count_of = |device: &str| screens.iter().find(|screen| screen.device == device).map_or(0, |screen| screen.tiles.len());
+    Rearrange::into_gap((&home.device, home.workspace), (device, gap)).is_some_and(|rearrange| rearrange.refused(count_of).is_none())
+}
+
 enum Press {
     Cancelled,
-    Held { window: HWND, pressed_at_on_screen: POINT, scale: f32, moving: bool },
+    Held { cargo: Cargo, home: Home, pressed_at_on_screen: POINT, scale: f32, moving: bool },
 }
 
 fn press_now() -> Option<Press> {
@@ -162,15 +241,19 @@ fn press_now() -> Option<Press> {
             Stage::Moving(_) => true,
             Stage::Cancelled => return Some(Press::Cancelled),
         };
-        Some(Press::Held { window: drag.window, pressed_at_on_screen: drag.pressed_at_on_screen, scale: drag.pressed_screen_scale, moving })
+        Some(Press::Held { cargo: drag.cargo, home: drag.home.clone(), pressed_at_on_screen: drag.pressed_at_on_screen, scale: drag.pressed_screen_scale, moving })
     })
 }
 
 pub(super) fn drag_move() -> bool {
     let point = cursor();
     let Some(press) = press_now() else { return false };
-    let Press::Held { window, pressed_at_on_screen, scale, moving } = press else { return true };
-    if !moving && !start_moving(window, pressed_at_on_screen, scale, point) {
+    let Press::Held { cargo, home, pressed_at_on_screen, scale, moving } = press else { return true };
+    let make_ghost = || match cargo {
+        Cargo::Window(window) => window_ghost(window, scale).ok_or_else(|| ws::views::who(window)),
+        Cargo::WholeWorkspace => workspace_ghost(&home).ok_or_else(|| format!("{} workspace {}", home.device, home.workspace + 1)),
+    };
+    if !moving && !start_moving(pressed_at_on_screen, point, make_ghost) {
         return true;
     }
     let on = SESSION.with_borrow(|session| session.as_ref().and_then(|session| session.screens.iter().find(|screen| inside(&screen.monitor_rect, point)).map(|screen| screen.popup)));
@@ -178,22 +261,29 @@ pub(super) fn drag_move() -> bool {
         select_screen_under_mouse(popup);
     }
     let Some((ghost, (w, h), resized, rects)) = aim_and_size_ghost(point) else { return true };
+    let top = match cargo {
+        Cargo::Window(_) => point.y - h / 2,
+        Cargo::WholeWorkspace => point.y + (TILE_GHOST_BELOW_CURSOR * scale).round() as i32,
+    };
     invalidate_rects(rects);
     let flags = if resized.is_some() { SWP_NOACTIVATE | SWP_SHOWWINDOW } else { SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW };
     // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
-    unsafe { let _ = SetWindowPos(ghost, Some(HWND_TOPMOST), point.x - w / 2, point.y - h / 2, w, h, flags); }
+    unsafe { let _ = SetWindowPos(ghost, Some(HWND_TOPMOST), point.x - w / 2, top, w, h, flags); }
     true
 }
 
-fn start_moving(window: HWND, pressed_at_on_screen: POINT, scale: f32, point: POINT) -> bool {
+fn start_moving(pressed_at_on_screen: POINT, point: POINT, make_ghost: impl FnOnce() -> Result<Ghost, String>) -> bool {
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     let (drag_x, drag_y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     if (point.x - pressed_at_on_screen.x).abs() <= drag_x && (point.y - pressed_at_on_screen.y).abs() <= drag_y {
         return false;
     }
-    let Some(ghost) = drag_ghost(window, scale) else {
-        warn!("overview: drag preview for {} not created", ws::views::who(window));
-        return false;
+    let ghost = match make_ghost() {
+        Ok(ghost) => ghost,
+        Err(what) => {
+            warn!("overview: drag preview for {what} not created");
+            return false;
+        }
     };
     let old = SESSION.with_borrow_mut(|session| {
         let session = session.as_mut()?;
@@ -201,7 +291,7 @@ fn start_moving(window: HWND, pressed_at_on_screen: POINT, scale: f32, point: PO
         session.hovered.take()
     });
     hover_changed(old);
-    dim_dragged_preview(window, true);
+    dim_dragged_previews();
     invalidate_rects(SESSION.with_borrow(|session| session.as_ref().map(Session::rects_a_drag_repaints)).unwrap_or_default());
     true
 }
@@ -211,8 +301,7 @@ type GhostMove = (HWND, (i32, i32), Option<(i32, i32)>, Vec<(HWND, RECT)>);
 fn aim_and_size_ghost(point: POINT) -> Option<GhostMove> {
     SESSION.with_borrow_mut(|session| {
         let session = session.as_mut()?;
-        let home = session.drag.as_ref()?.home.clone();
-        let Pointed { screen, aim, over_band } = pointed_at(session, point, &home).unwrap_or(Pointed { screen: usize::MAX, aim: None, over_band: false });
+        let Pointed { screen, aim, over_band } = pointed_at(session, point, session.drag.as_ref()?).unwrap_or(Pointed { screen: usize::MAX, aim: None, over_band: false });
         let before = session.drag.as_ref()?.would_drop_on;
         let now = aim.map(|aim| (screen, aim));
         let rects = aim_rects_to_repaint(session, before, now);
@@ -236,17 +325,18 @@ fn aim_rects_to_repaint(session: &Session, before: Option<(usize, Aim)>, now: Op
 }
 
 fn resize_ghost_on_crossing_the_band(ghost: &mut Ghost, over_band: bool, (tile_w, screen_w, screen_scale): (i32, i32, f32), pressed_screen_scale: f32) -> Option<(i32, i32)> {
-    if over_band == ghost.tile_sized {
+    let Some(Picture::Window(picture)) = &mut ghost.picture else { return None };
+    if over_band == picture.tile_sized {
         return None;
     }
-    ghost.tile_sized = over_band;
+    picture.tile_sized = over_band;
     let w = if over_band {
-        ((ghost.window_size.0 as i64 * tile_w as i64 / screen_w.max(1) as i64) as i32).max((GHOST_LEAST_OVER_BAND * screen_scale).round() as i32)
+        ((picture.window_size.0 as i64 * tile_w as i64 / screen_w.max(1) as i64) as i32).max((GHOST_LEAST_OVER_BAND * screen_scale).round() as i32)
     } else {
         (GHOST_W * pressed_screen_scale).round() as i32
     };
-    ghost.size = ghost_size(ghost.window_size, w);
-    if let Some(preview) = &ghost.preview {
+    ghost.size = ghost_size(picture.window_size, w);
+    if let Some(preview) = &picture.preview {
         preview.draw_whole_into(RECT { left: 0, top: 0, right: ghost.size.0, bottom: ghost.size.1 });
     }
     Some(ghost.size)
@@ -260,7 +350,7 @@ pub(super) fn on_release(popup: HWND, point: POINT) {
     if let Some(drag) = &drag
         && !matches!(drag.stage, Stage::StillAClick)
     {
-        dim_dragged_preview(drag.window, false);
+        undim_previews();
         invalidate_rects(marks);
     }
     match drag {
@@ -272,8 +362,9 @@ pub(super) fn on_release(popup: HWND, point: POINT) {
 
 pub(super) fn capture_lost() {
     let marks = SESSION.with_borrow(|session| session.as_ref().map(Session::rects_a_drag_repaints)).unwrap_or_default();
-    if let Some(drag) = SESSION.with_borrow_mut(|session| session.as_mut()?.drag.take()) {
-        dim_dragged_preview(drag.window, false);
+    let drag = SESSION.with_borrow_mut(|session| session.as_mut()?.drag.take());
+    if drag.is_some() {
+        undim_previews();
         invalidate_rects(marks);
     }
 }
@@ -283,10 +374,12 @@ pub(super) fn cancel_drag() -> bool {
     let old = SESSION.with_borrow_mut(|session| {
         let drag = session.as_mut()?.drag.as_mut()?;
         drag.would_drop_on = None;
-        matches!(drag.stage, Stage::Moving(_)).then(|| (drag.window, std::mem::replace(&mut drag.stage, Stage::Cancelled)))
+        matches!(drag.stage, Stage::Moving(_)).then(|| std::mem::replace(&mut drag.stage, Stage::Cancelled))
     });
-    let Some((window, _)) = old else { return false };
-    dim_dragged_preview(window, false);
+    if old.is_none() {
+        return false;
+    }
+    undim_previews();
     invalidate_rects(marks);
     true
 }
@@ -296,18 +389,40 @@ fn drop_where_released(drag: Drag) {
     let target = SESSION.with_borrow(|session| {
         session.as_ref()?.screens.iter().find_map(|screen| {
             let monitor = screen.monitor_rect;
-            inside(&monitor, point).then(|| (screen.popup, screen.device.clone(), screen.drop_target(POINT { x: point.x - monitor.left, y: point.y - monitor.top })))
+            let local = POINT { x: point.x - monitor.left, y: point.y - monitor.top };
+            let to = || if drag.window().is_some() { screen.drop_target(local) } else { screen.gap_at(local) };
+            inside(&monitor, point).then(|| (screen.popup, screen.device.clone(), to()))
         })
     });
-    let (window, home) = (drag.window, drag.home.clone());
+    let (cargo, home) = (drag.cargo, drag.home.clone());
     drop(drag);
     let Some((popup, device, Some(to))) = target else { return };
-    if (device.as_str(), to) == (home.device.as_str(), home.workspace) {
-        return;
+    match cargo {
+        Cargo::Window(_) if (device.as_str(), to) == (home.device.as_str(), home.workspace) => {}
+        Cargo::Window(window) => drop_window(window, popup, &device, to),
+        Cargo::WholeWorkspace => drop_workspace(&home, popup, &device, to),
     }
-    match ws::moves::place(window, &device, to) {
+}
+
+fn drop_workspace(home: &Home, popup: HWND, device: &str, gap: usize) {
+    STAYS_OPEN_WHILE_IT_REARRANGES.set(true);
+    let rearranged = ws::rearrange::rearrange((&home.device, home.workspace), (device, gap));
+    STAYS_OPEN_WHILE_IT_REARRANGES.set(false);
+    match rearranged {
+        Ok(stayed) => {
+            rebuild_after_rearranging();
+            if stayed > 0 {
+                show_note(popup, Note::SomeStayed);
+            }
+        }
+        Err(why) => show_note(popup, Note::CantMoveWorkspace(why)),
+    }
+}
+
+fn drop_window(window: HWND, popup: HWND, device: &str, to: usize) {
+    match ws::moves::place(window, device, to) {
         Ok(()) => {
-            if to != ws::views::active(&device) {
+            if to != ws::views::active(device) {
                 stop_giving_focus_back_to(window);
             }
             rebuild();
@@ -445,24 +560,12 @@ pub(super) unsafe extern "system" fn close_button_wndproc(button: HWND, message:
     }
 }
 
-fn paint_plain_card(popup: HWND) {
-    let mut paint = PAINTSTRUCT::default();
-    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
-    unsafe {
-        let dc = BeginPaint(popup, &mut paint);
-        let card = CreateSolidBrush(ui::color::cref(ui::theme().b.card));
-        FillRect(dc, &paint.rcPaint, card);
-        let _ = DeleteObject(card.into());
-        let _ = EndPaint(popup, &paint);
-    }
-}
-
 // why unsafe: https://canaangm.github.io/des-k/code.html#callbacks
 unsafe extern "system" fn ghost_wndproc(popup: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
-            paint_plain_card(popup);
+            paint_ghost(popup);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -476,3 +579,6 @@ unsafe extern "system" fn ghost_wndproc(popup: HWND, message: u32, wparam: WPARA
         _ => unsafe { DefWindowProcW(popup, message, wparam, lparam) },
     }
 }
+
+#[cfg(test)]
+mod tests;

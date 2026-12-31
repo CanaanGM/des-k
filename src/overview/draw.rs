@@ -23,6 +23,7 @@ pub(super) struct Marks {
     pub(super) hovered: Option<HWND>,
     pub(super) selected: Option<HWND>,
     pub(super) dragged: Option<HWND>,
+    pub(super) dragged_tile: Option<usize>,
     pub(super) aim: Option<Aim>,
     pub(super) hovered_tile: Option<usize>,
     pub(super) bar: Option<Bar>,
@@ -167,7 +168,10 @@ fn bar_items(screen: &Screen, bar: Bar, theme: &Theme) -> BarItems {
             ];
             BarItems { items, gap_inside_an_item: 8.0 }
         }
-        Bar::Drag => BarItems { items: vec![item(vec![small("Drop on a workspace")], false), item(vec![key("Esc"), small("Cancel")], false)], gap_inside_an_item: 8.0 },
+        Bar::Drag | Bar::DragWorkspace => {
+            let drop = if bar == Bar::Drag { "Drop on a workspace" } else { "Drop between workspaces, on any screen" };
+            BarItems { items: vec![item(vec![small(drop)], false), item(vec![key("Esc"), small("Cancel")], false)], gap_inside_an_item: 8.0 }
+        }
         Bar::Note(note) => {
             let NoteWords { icon, line, under, warns } = note.words();
             let pieces = vec![Piece::Icon(icon, if warns { b.warn } else { b.tx2 }), Piece::Text(line.into(), F::Bold, b.tx), small(under)];
@@ -316,6 +320,11 @@ fn draw(c: &Canvas, screen: &Screen, marks: &Marks) {
     if marks.aim == Some(Aim::Spread) {
         c.stroke_rr(grow_bx(area, SPREAD_AIM_RING_OUT + RING_WIDTH / 2.0), 8.0 + RING_WIDTH / 2.0, RING_WIDTH, op(b.acc));
     }
+    if let Some(Aim::Gap(gap)) = marks.aim
+        && let Some(mark) = screen.gap_mark(gap)
+    {
+        c.fill_rr(dip_box(c, mark), GAP_MARK_W / 2.0, op(b.acc));
+    }
     if let Some(bar) = marks.bar {
         draw_bar(c, screen, bar, bar_box(&c.measuring(), screen, bar));
     }
@@ -335,17 +344,29 @@ fn draw_tile(c: &Canvas, screen: &Screen, marks: &Marks, i: usize, tile: &Tile) 
     let at = dip_box(c, tile.rect);
     draw_tile_ring(c, screen, marks, i, at);
     draw_tile_face(c, screen, tile, at);
-    for mini in tile.minis_back_to_front.iter().filter(|mini| mini.shown_as_card) {
-        let mini_at = dip_box(c, mini.rect);
-        c.boxed(mini_at, 0.0, b.card, Some(b.line));
-        if mini_at.2 >= MINI_ICON && mini_at.3 >= MINI_ICON {
-            c.icon(mini_at.0 + (mini_at.2 - MINI_ICON) / 2.0, mini_at.1 + (mini_at.3 - MINI_ICON) / 2.0, MINI_ICON, mini.icon);
+    draw_minis_with_no_preview(c, tile.minis_back_to_front.iter());
+    if marks.dragged_tile == Some(i) {
+        if c.t.hc {
+            c.stroke_dash(grow_bx(at, TILE_RING_GAP + RING_WIDTH / 2.0), 4.0, RING_WIDTH, op(b.tx), gp::DashStyleDash);
+        } else {
+            c.fill_rr(at, 4.0, alpha(b.card, 0.6));
         }
     }
     let chip_center = chip_and_name(c, at, at.1 + at.3 + TILE_TO_CHIP, i, &tile.name, i == screen.shown);
     if screen.marked_by_workspace.iter().any(|mark| mark.0 == i) {
         let top = at.1 + at.3 + TILE_TO_CHIP + CHIP_H + CHIP_TO_MARK;
         c.fill_rr((chip_center - MARK_DOT / 2.0, top, MARK_DOT, MARK_DOT), MARK_DOT / 2.0, op(b.acc));
+    }
+}
+
+fn draw_minis_with_no_preview<'a>(c: &Canvas, minis: impl Iterator<Item = &'a Slot>) {
+    let b = c.t.b;
+    for mini in minis.filter(|mini| mini.shown_as_card) {
+        let mini_at = dip_box(c, mini.rect);
+        c.boxed(mini_at, 0.0, b.card, Some(b.line));
+        if mini_at.2 >= MINI_ICON && mini_at.3 >= MINI_ICON {
+            c.icon(mini_at.0 + (mini_at.2 - MINI_ICON) / 2.0, mini_at.1 + (mini_at.3 - MINI_ICON) / 2.0, MINI_ICON, mini.icon);
+        }
     }
 }
 
@@ -414,14 +435,18 @@ fn draw_spread_window(c: &Canvas, screen: &Screen, marks: &Marks, slot: &Slot) {
     }
 }
 
-pub(super) fn paint_screen(dc: HDC, size: (i32, i32), screen: &Screen, marks: &Marks, (origin_x, origin_y): (i32, i32), theme: Theme) {
-    let fonts = ui::fonts::fonts(screen.scale);
+fn fill_all(dc: HDC, (w, h): (i32, i32), color: u32) {
     // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
     unsafe {
-        let page = CreateSolidBrush(ui::color::cref(theme.b.bg));
-        FillRect(dc, &RECT { left: 0, top: 0, right: size.0, bottom: size.1 }, page);
-        let _ = DeleteObject(page.into());
+        let brush = CreateSolidBrush(ui::color::cref(color));
+        FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, brush);
+        let _ = DeleteObject(brush.into());
     }
+}
+
+pub(super) fn paint_screen(dc: HDC, size: (i32, i32), screen: &Screen, marks: &Marks, (origin_x, origin_y): (i32, i32), theme: Theme) {
+    let fonts = ui::fonts::fonts(screen.scale);
+    fill_all(dc, size, theme.b.bg);
     if let Some(strength) = shadow_strength(&theme) {
         let shift = |rect: RECT| RECT { left: rect.left - origin_x, top: rect.top - origin_y, right: rect.right - origin_x, bottom: rect.bottom - origin_y };
         for slot in screen.slots.iter().filter(|slot| !slot.shown_as_card) {
@@ -451,6 +476,36 @@ fn paint_open_or_leaving_popup(dc: HDC, popup: HWND, size: (i32, i32), origin: (
             paint_screen(dc, size, screen, &Marks::default(), origin, theme);
         }
     });
+}
+
+pub(super) fn paint_ghost_tile(dc: HDC, size: (i32, i32), screen: &Screen, tile: &Tile, theme: Theme) {
+    let fonts = ui::fonts::fonts(screen.scale);
+    fill_all(dc, size, theme.b.card);
+    let c = Canvas::new(dc, true, screen.scale, theme, &fonts).shifted(tile.rect.left, tile.rect.top);
+    draw_tile_face(&c, screen, tile, dip_box(&c, tile.rect));
+    draw_minis_with_no_preview(&c, tile.minis_back_to_front.iter().filter(|mini| !mini.pinned));
+}
+
+pub(super) fn paint_ghost(popup: HWND) {
+    let mut paint_info = PAINTSTRUCT::default();
+    let mut client = RECT::default();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    let dc = unsafe { BeginPaint(popup, &mut paint_info) };
+    // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
+    // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
+    unsafe { let _ = GetClientRect(popup, &mut client); }
+    let (size, theme) = ((client.right, client.bottom), ui::theme());
+    ui::canvas::buffered(dc, 0, 0, size.0, size.1, |buffer| {
+        SESSION.with(|cell| {
+            let session = cell.try_borrow().ok();
+            match session.as_ref().and_then(|session| session.as_ref()?.dragged_workspace()) {
+                Some((screen, tile)) => paint_ghost_tile(buffer, size, screen, tile, theme),
+                None => fill_all(buffer, size, theme.b.card),
+            }
+        });
+    });
+    // why unsafe: https://canaangm.github.io/des-k/code.html#drawing
+    unsafe { let _ = EndPaint(popup, &paint_info); }
 }
 
 pub(super) fn paint(popup: HWND) {

@@ -4,7 +4,7 @@ pub(super) mod keys;
 use super::*;
 use act::act;
 use crate::settings_page::cards::colors::{caret_at_nearest_digit_edge, enter_hex, enter_if_new, hex_insert, leave_hex};
-use crate::settings_page::cards::place::{ACROSS, DOWN, whole_percent_of_work_area, set_place};
+use crate::settings_page::cards::place::{ACROSS, DOWN, SIZE, whole_percent_of_work_area, set_place};
 use crate::settings_page::cards::wallpaper::wall_wheel;
 use keys::{hit_at, on_key, point};
 use super::edit_box::{BOX_EDIT, BOX_EMPTY_HINT, BOX_FIELD_AS_TAKEN, BOX_FONT, edit_text, place_box};
@@ -90,16 +90,25 @@ fn on_key_down(h: HWND, wp: WPARAM, lp: LPARAM) {
     }
 }
 
-fn show_the_hand_over_what_opens_the_picker(h: HWND) {
+fn pointer_over(w: &Win, ctl: Option<Ctl>) -> PCWSTR {
+    match (ctl, &w.screen_picture) {
+        (Some(Ctl::Corner), Some(picture)) if picture.corner_leans_like_a_backslash() => IDC_SIZENWSE,
+        (Some(Ctl::Corner), Some(_)) => IDC_SIZENESW,
+        _ if click_opens_the_picker(w, ctl) => IDC_HAND,
+        _ => IDC_ARROW,
+    }
+}
+
+fn show_the_pointer_for_what_is_under_it(h: HWND) {
     let mut pt = POINT::default();
     // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
     unsafe { let _ = GetCursorPos(&mut pt); }
     // why unsafe: https://canaangm.github.io/des-k/code.html#window-handles
     // why unsafe: https://canaangm.github.io/des-k/code.html#buffers
     unsafe { let _ = ScreenToClient(h, &mut pt); }
-    let hand = get(|w| click_opens_the_picker(w, hit_at(w, (pt.x as f32 / w.scale, pt.y as f32 / w.scale)))) == Some(true);
+    let pointer = get(|w| pointer_over(w, hit_at(w, (pt.x as f32 / w.scale, pt.y as f32 / w.scale)))).unwrap_or(IDC_ARROW);
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
-    let _ = unsafe { SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok()) };
+    let _ = unsafe { SetCursor(LoadCursorW(None, pointer).ok()) };
 }
 
 fn start_editing_the_hex_box(k: &'static str) -> bool {
@@ -143,7 +152,7 @@ fn closed_the_menu_from_outside(lp: LPARAM) -> bool {
 }
 
 fn takes_the_focus(c: &Ctl) -> bool {
-    !matches!(c, Ctl::Item(_) | Ctl::ScreenItem(_) | Ctl::WallTick(_) | Ctl::WsTile(..) | Ctl::ShowTile(..))
+    !matches!(c, Ctl::Item(_) | Ctl::ScreenItem(_) | Ctl::WallTick(_) | Ctl::WsTile(..) | Ctl::ShowTile(..) | Ctl::Corner)
 }
 
 fn press_on_the_picture_moves_the_card_there(w: &mut Win, (x, y): (f32, f32)) {
@@ -153,6 +162,15 @@ fn press_on_the_picture_moves_the_card_there(w: &mut Win, (x, y): (f32, f32)) {
         && let Some(at) = w.hits.iter().find(|h| h.ctl == Ctl::Picture).map(|h| h.at)
     {
         w.custom_drag_percent = Some(whole_percent_of_work_area(at, (x, y)));
+    }
+}
+
+fn press_on_the_corner_grabs_it(w: &mut Win, at: (f32, f32)) {
+    if w.press == Some(Ctl::Corner)
+        && let Some(picture) = w.screen_picture
+    {
+        w.focus = Some(Ctl::Stepper(SIZE));
+        w.corner_drag = Some(CornerDrag::start(picture, at));
     }
 }
 
@@ -170,6 +188,7 @@ fn press_the_thumb_or_a_control(w: &mut Win, (x, y): (f32, f32)) {
                 w.focus = Some(p.keyboard_stop());
             }
             press_on_the_picture_moves_the_card_there(w, (x, y));
+            press_on_the_corner_grabs_it(w, (x, y));
         }
     }
 }
@@ -232,6 +251,11 @@ fn move_the_custom_spot(w: &mut Win, lp: LPARAM) -> bool {
     }
 }
 
+fn resize_by_the_corner(w: &mut Win, lp: LPARAM) -> bool {
+    let to = point(lp, w.scale);
+    w.corner_drag.as_mut().map(|drag| drag.move_to(to)).is_some()
+}
+
 fn hover_changed(w: &mut Win, lp: LPARAM) -> bool {
     let hover = hit_at(w, point(lp, w.scale));
     std::mem::replace(&mut w.hover, hover) != hover
@@ -251,7 +275,7 @@ fn on_mouse_move(h: HWND, lp: LPARAM) {
     let drag = get(|w| scroll_for_the_thumb_dragged_to(w, lp)).flatten();
     if let Some(to) = drag {
         scroll_to(to);
-    } else if set(|w| move_the_custom_spot(w, lp)) == Some(true) {
+    } else if set(|w| move_the_custom_spot(w, lp) || resize_by_the_corner(w, lp)) == Some(true) {
         layout();
     } else if set(|w| hover_changed(w, lp)) == Some(true) {
         hear_when_the_mouse_leaves(h);
@@ -271,11 +295,20 @@ fn click_released_where_it_was_pressed(w: &mut Win, lp: LPARAM) -> Option<Ctl> {
     (!dragged && was.is_some() && was == now).then_some(was).flatten()
 }
 
-fn on_release(lp: LPARAM) {
+fn take_what_was_dragged_before_releasing_the_mouse_clears_it() -> (Option<(f64, f64)>, Option<CornerDrag>) {
+    let dragged = set(|w| (w.custom_drag_percent.take(), w.corner_drag.take())).unwrap_or_default();
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     unsafe { let _ = ReleaseCapture(); }
-    if let Some(Some((x, y))) = set(|w| w.custom_drag_percent.take()) {
+    dragged
+}
+
+fn on_release(lp: LPARAM) {
+    let (custom_spot, corner) = take_what_was_dragged_before_releasing_the_mouse_clears_it();
+    if let Some((x, y)) = custom_spot {
         write_the_custom_spot_across_then_down(x, y);
+    }
+    if let Some(drag) = corner {
+        set_place(SIZE, drag.size as f64);
     }
     let click = set(|w| click_released_where_it_was_pressed(w, lp)).flatten();
     if let Some(c) = click {
@@ -391,7 +424,7 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LP
         WM_KILLFOCUS => pick_lost_keys(),
         WM_TIMER if wp.0 == EASE_TIMER => ease_step(),
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-            show_the_hand_over_what_opens_the_picker(h);
+            show_the_pointer_for_what_is_under_it(h);
             return LRESULT(1);
         }
         WM_CHAR if picker_is_open() => {}
@@ -408,6 +441,7 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LP
             let _ = set(|w| {
                 w.thumb_grabbed_at = None;
                 w.custom_drag_percent = None;
+                w.corner_drag = None;
             });
             finish_drag();
         }
@@ -435,3 +469,6 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LP
     }
     LRESULT(0)
 }
+
+#[cfg(test)]
+mod tests;

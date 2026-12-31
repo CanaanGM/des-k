@@ -54,11 +54,29 @@ thread_local! {
     static HAS_SEGOE_UI_VARIABLE: Cell<Option<bool>> = const { Cell::new(None) };
     static HAS_SEGOE_FLUENT_ICONS: Cell<Option<bool>> = const { Cell::new(None) };
     static FONTS_BY_SCALE: RefCell<HashMap<u32, Rc<Fonts>>> = RefCell::new(HashMap::new());
+    static LAST_SIZED: RefCell<Vec<(u32, Rc<Fonts>)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn fonts(scale: f32) -> Rc<Fonts> {
     let key = (scale * 100.0).round() as u32;
     FONTS_BY_SCALE.with_borrow_mut(|by_scale| by_scale.entry(key).or_insert_with(|| Rc::new(Fonts::new(scale))).clone())
+}
+
+const SIZED_KEPT: usize = 4;
+
+pub(crate) fn sized(scale: f32) -> Rc<Fonts> {
+    let key = (scale * 100.0).round() as u32;
+    LAST_SIZED.with_borrow_mut(|kept| {
+        if let Some((_, fonts)) = kept.iter().find(|(k, _)| *k == key) {
+            return fonts.clone();
+        }
+        if kept.len() == SIZED_KEPT {
+            kept.remove(0);
+        }
+        let fonts = Rc::new(Fonts::new(scale));
+        kept.push((key, fonts.clone()));
+        fonts
+    })
 }
 
 fn family(face: Face, variable: bool) -> &'static str {

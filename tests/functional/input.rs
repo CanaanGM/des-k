@@ -12,6 +12,7 @@ use crate::look;
 
 const EXTENDED_KEYS: [VIRTUAL_KEY; 14] = [VK_LWIN, VK_RWIN, VK_RCONTROL, VK_RMENU, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_INSERT, VK_DELETE];
 const SETTLE_AFTER_KEYS: Duration = Duration::from_millis(60);
+const BETWEEN_DRAG_STEPS: Duration = Duration::from_millis(15);
 
 fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
@@ -59,6 +60,18 @@ pub fn click_at(point: POINT) {
 
 pub fn double_click_at(point: POINT) {
     clicks_at(point, 2);
+}
+
+pub fn drag(from: POINT, to: POINT) {
+    const STEPS: i32 = 20;
+    put_mouse_at(from.x, from.y);
+    send(&[left_button(MOUSEEVENTF_LEFTDOWN)]);
+    for step in 1..=STEPS {
+        put_mouse_at(from.x + (to.x - from.x) * step / STEPS, from.y + (to.y - from.y) * step / STEPS);
+        std::thread::sleep(BETWEEN_DRAG_STEPS);
+    }
+    send(&[left_button(MOUSEEVENTF_LEFTUP)]);
+    std::thread::sleep(SETTLE_AFTER_KEYS);
 }
 
 pub fn put_mouse_on_primary_screen() {

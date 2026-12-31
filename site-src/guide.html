@@ -253,6 +253,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1</code></pre></li>
       <tr><td>Click a tile</td><td>That screen switches to that workspace, and the overview stays open on its windows</td></tr>
       <tr><td>Double click a tile</td><td>You go to that workspace, and the overview closes</td></tr>
       <tr><td>Drag a window onto a tile</td><td>The window moves to that workspace, on any screen</td></tr>
+      <tr><td>Drag a tile between two tiles, on any screen</td><td>The whole workspace moves there, with its windows, name and picture. A mark shows where it will land. The workspaces after it get new numbers, and each screen keeps 2 to 9. Pick the tile up by an empty part, or by the number or name under it. Pinned windows stay on their screen, and colors stay with their number.</td></tr>
       <tr><td>Arrow keys or <code>Tab</code>, then <code>Enter</code></td><td>Pick a window with the keyboard and go to it</td></tr>
       <tr><td>A digit, <code>1</code> … <code>9</code>, <code>Win+1</code> … <code>Win+9</code>, or your switch keys</td><td>Switch the screen under the mouse to that workspace. The overview stays open.</td></tr>
       <tr><td>Click the <strong>X</strong> on a window, middle click it, or <code>Ctrl+W</code></td><td>Close that window. The overview stays open.</td></tr>
@@ -291,6 +292,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1</code></pre></li>
 <section class="card">
   <h2>When a hidden window wants you</h2>
   <p>A window on a workspace you are not looking at leaves the taskbar and Alt+Tab, so each screen shows only what is on it. Admin windows, like Task Manager, still show in Alt+Tab. Store apps, like Calculator, keep their taskbar button, because Windows ignores des-k there. Clicking it takes you to the app's workspace.</p>
+  <p>Taskbar buttons come back in the order you left them, also after you drag one. Buttons that never left, such as a pinned window's, come first.</p>
   <p>When a hidden window flashes for attention (a new Slack message, a finished build), des-k shows a note on its screen, like "Slack misses you". That workspace keeps a small dot on the indicator and in the overview until you go there. Change the words at <strong>Popup words</strong> in Settings, Attention (<code>[attention] text</code>), where <code>{{appname}}</code> stands for the app's name. Turn the notes off with <strong>Show windows that want you</strong> (<code>[attention] enabled</code>).</p>
   <p>When a hidden window comes to the front by itself, des-k switches its screen to that workspace. Turn that off with <strong>Follow a window</strong> in Settings, Workspaces (<code>follow_activation</code>).</p>
 </section>
@@ -350,6 +352,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1</code></pre></li>
   <h2>Change how des-k looks</h2>
   <h3>Where the indicator shows</h3>
   <p>In Settings, Indicator, click one of the 9 spots on the little screen picture: a corner, an edge or the center (<code>[indicator] spot</code>). Distance sets how far it stays from the edges (<code>gap</code>). Or choose <strong>Custom</strong> and drag it anywhere (<code>x</code>, <code>y</code>). With two or more screens, pick one in the Screen list to give it its own place. <strong>Same as all screens</strong> undoes that, and <strong>Show it there</strong> shows the real indicator on that screen.</p>
+  <h3>The indicator's size</h3>
+  <p>On the same screen picture, drag the small square at the card's corner. The indicator grows or shrinks as a whole, from half its usual size to three times it (<code>size</code>). <strong>Size</strong> below the picture does the same in steps of 5 percent. A screen you pick in the Screen list can have its own size. des-k never lets a bigger indicator grow past the edges of the screen.</p>
   <h3>The indicator's style</h3>
   <p><strong>Style</strong> is a <strong>Card</strong> with the workspace number, or a plain row of <strong>Dots</strong> (<code>style</code>). <strong>Indicator stays</strong> and <strong>Indicator fades out</strong> set how long it shows and fades, in milliseconds (<code>hold_ms</code>, <code>fade_ms</code>). <strong>Workspace indicator</strong> turns it off (<code>enabled</code>).</p>
   <h3>Your colors</h3>
@@ -461,9 +465,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1</code></pre></li>
         <tr><td><code>[indicator] spot</code></td><td>"center"</td><td>"top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right", "custom"</td><td>Where the indicator shows</td></tr>
         <tr><td><code>[indicator] gap</code></td><td>24</td><td>0 to 400</td><td>Its distance from the screen's edges, in pixels at 100% scale</td></tr>
         <tr><td><code>[indicator] x</code>, <code>y</code></td><td>50</td><td>0 to 100</td><td>With <code>"custom"</code>: where its center sits, in percent of the screen</td></tr>
+        <tr><td><code>[indicator] size</code></td><td>100</td><td>50 to 300</td><td>How big it is, in percent of its usual size</td></tr>
         <tr><td><code>[indicator] hold_ms</code></td><td>550</td><td>0 to 5000</td><td>How long it stays, in milliseconds</td></tr>
         <tr><td><code>[indicator] fade_ms</code></td><td>200</td><td>0 to 2000</td><td>How long it takes to fade</td></tr>
-        <tr><td><code>[indicator.screens."&lt;id&gt;"]</code></td><td>none</td><td>any of <code>spot</code>, <code>gap</code>, <code>x</code>, <code>y</code></td><td>A screen's own place for the indicator</td></tr>
+        <tr><td><code>[indicator.screens."&lt;id&gt;"]</code></td><td>none</td><td>any of <code>spot</code>, <code>gap</code>, <code>x</code>, <code>y</code>, <code>size</code></td><td>A screen's own place and size for the indicator</td></tr>
         <tr><td><code>[attention] enabled</code></td><td>true</td><td>true, false</td><td>A note when a hidden window flashes</td></tr>
         <tr><td><code>[attention] text</code></td><td>"{{appname}} misses you"</td><td>up to 100 characters</td><td>The note's words</td></tr>
         <tr><td><code>[colors] accent</code></td><td>"windows"</td><td>"windows", <code>"#RRGGBB"</code></td><td>des-k's accent: your Windows accent color, or your own</td></tr>

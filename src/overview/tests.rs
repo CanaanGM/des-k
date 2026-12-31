@@ -1,7 +1,8 @@
 use super::*;
-use super::drag::{Aim, WindowHome};
-use super::draw::{draw_close_x, paint_screen};
-use super::layout::{Slot, Tile, intersect, place_in, spread, tile_strip};
+use crate::ws::rearrange::Refused;
+use super::drag::{Aim, Cargo, Home};
+use super::draw::{draw_close_x, paint_ghost_tile, paint_screen};
+use super::layout::{Slot, intersect, place_in, spread, tile_strip};
 use super::switching::focus_back_after_a_switch;
 use crate::ui::{DARK, LIGHT, fonts::Fonts};
 use windows::core::Error;
@@ -62,8 +63,8 @@ fn the_keys_show_only_on_the_screen_they_act_on_and_a_note_on_its_own_screen() {
     assert_eq!((session.bar(0), session.bar(1)), (None, Some(Bar::Keys)));
     session.screens[0].note = Some(Note::CantMove);
     assert_eq!((session.bar(0), session.bar(1)), (Some(Bar::Note(Note::CantMove)), Some(Bar::Keys)));
-    let home = WindowHome { device: "D".into(), workspace: 0 };
-    session.drag = Some(Drag { window: HWND::default(), home, pressed_at_on_screen: POINT::default(), pressed_screen_scale: 1.0, stage: Stage::Cancelled, would_drop_on: None });
+    let home = Home { device: "D".into(), workspace: 0 };
+    session.drag = Some(Drag { cargo: Cargo::Window(HWND::default()), home, pressed_at_on_screen: POINT::default(), pressed_screen_scale: 1.0, stage: Stage::Cancelled, would_drop_on: None });
     assert_eq!(session.bar(1), Some(Bar::Keys), "a press that is not moving says nothing new");
 }
 
@@ -173,6 +174,9 @@ fn render() {
         ("twelve", (many, 1, 4, Labels::Hover, &[]), Marks { selected: Some(code), bar: Some(Bar::Keys), ..Marks::default() }),
         ("drag-tile", (design_windows(), 1, 4, Labels::Hover, &[]), Marks { dragged: Some(note), aim: Some(Aim::Tile(2)), bar: Some(Bar::Drag), ..Marks::default() }),
         ("drag-spread", (design_windows(), 1, 4, Labels::Hover, &[]), Marks { aim: Some(Aim::Spread), bar: Some(Bar::Drag), ..Marks::default() }),
+        ("drag-workspace", (design_windows(), 0, 4, Labels::Hover, &["Settings", "Spotify Premium"]), Marks { dragged_tile: Some(1), aim: Some(Aim::Gap(3)), bar: Some(Bar::DragWorkspace), ..Marks::default() }),
+        ("workspace-too-few", (design_windows(), 1, 2, Labels::Hover, &[]), Marks { selected: Some(code), bar: Some(Bar::Note(Note::CantMoveWorkspace(Refused::LeavesTooFew))), ..Marks::default() }),
+        ("some-stayed", (design_windows(), 1, 4, Labels::Hover, &[]), Marks { selected: Some(code), bar: Some(Bar::Note(Note::SomeStayed)), ..Marks::default() }),
         ("cant-move", (design_windows(), 1, 4, Labels::Hover, &[]), Marks { selected: Some(code), bar: Some(Bar::Note(Note::CantMove)), ..Marks::default() }),
         ("cant-close-admin", (design_windows(), 1, 4, Labels::Hover, &[]), Marks { selected: Some(code), bar: Some(Bar::Note(Note::CantCloseAdmin)), ..Marks::default() }),
         ("cant-close", (design_windows(), 1, 4, Labels::Hover, &[]), Marks { selected: Some(code), bar: Some(Bar::Note(Note::CantClose)), ..Marks::default() }),
@@ -206,6 +210,10 @@ fn render() {
                 paint_screen(dc, (w, h), &screen, marks, (0, 0), theme);
                 draw_flat_stand_ins_for_what_dwm_draws(dc, &screen, marks, theme, scale);
             });
+            if let Some(tile) = marks.dragged_tile.map(|i| &screen.tiles[i]) {
+                let (w, h) = screen.tile_size();
+                ui::tests::save_png(w, h, &dir.join(format!("{name}-ghost-{theme_name}.png")), |dc| paint_ghost_tile(dc, (w, h), &screen, tile, theme));
+            }
         }
     }
 }

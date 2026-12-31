@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::{E_NOINTERFACE, E_NOTIMPL, E_UNEXPECTED, HWND},
         System::{
-            Com::{CLSCTX_ALL, CoCreateInstance, IServiceProvider},
+            Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IServiceProvider},
             SystemInformation::GetTickCount,
         },
         UI::{
@@ -13,7 +13,7 @@ use windows::{
             WindowsAndMessaging::IsWindow,
         },
     },
-    core::{Error, GUID, HRESULT, IUnknown, Interface, Result},
+    core::{Error, GUID, HRESULT, IUnknown, Interface, PWSTR, Result},
 };
 
 static CLOAKED_BY_US: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -183,6 +183,10 @@ fn unknown_layout_error() -> Error {
     Error::new(E_NOINTERFACE, "unknown Windows layout")
 }
 
+fn layout_mismatch() -> Error {
+    Error::new(E_UNEXPECTED, "IApplicationView layout mismatch")
+}
+
 fn ticks_now() -> u32 {
     // why unsafe: https://canaangm.github.io/des-k/code.html#plain-values
     unsafe { GetTickCount() }
@@ -195,6 +199,7 @@ const IID_APPLICATION_VIEW: GUID = GUID::from_u128(0x372E1D3B_38D3_42E4_A15B_8AB
 const SLOT_COLLECTION_GET_VIEW_FOR_HWND: usize = 6;
 const SLOT_VIEW_GET_THUMBNAIL_WINDOW: usize = 9;
 const SLOT_VIEW_SET_CLOAK: usize = 12;
+const SLOT_VIEW_GET_APP_USER_MODEL_ID: usize = 17;
 
 const CLOAK_TYPE_DEFAULT: u32 = 1;
 const CLOAK_ON: i32 = 2;
@@ -237,6 +242,24 @@ fn call_set_cloak(view: &IUnknown, cloak: i32) -> Result<()> {
     }
 }
 
+fn call_get_app_id(view: &IUnknown) -> Result<String> {
+    let mut text = PWSTR::null();
+    // why unsafe: https://canaangm.github.io/des-k/code.html#undocumented-view
+    unsafe {
+        let get_app_user_model_id: extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT =
+            std::mem::transmute(vtable_slot(view.as_raw(), SLOT_VIEW_GET_APP_USER_MODEL_ID));
+        get_app_user_model_id(view.as_raw(), &mut text).ok()?;
+    }
+    if text.is_null() {
+        return Ok(String::new());
+    }
+    // why unsafe: https://canaangm.github.io/des-k/code.html#raw-pointers
+    let id = String::from_utf16_lossy(unsafe { text.as_wide() });
+    // why unsafe: https://canaangm.github.io/des-k/code.html#owned-handles
+    unsafe { CoTaskMemFree(Some(text.0 as _)) };
+    Ok(id)
+}
+
 pub struct Shell {
     view_collection: Option<IUnknown>,
     taskbar: ITaskbarList,
@@ -262,6 +285,24 @@ impl Shell {
         self.set_cloak_and_taskbar_button(window, false)
     }
 
+    pub fn uncloak_before_its_taskbar_button(&self, window: HWND) -> Result<()> {
+        self.set_cloak(window, false)
+    }
+
+    pub fn add_taskbar_button(&self, window: HWND) -> Result<()> {
+        self.update_taskbar_button(window, false)?;
+        remember_cloak(window, false);
+        Ok(())
+    }
+
+    pub fn app_id(&self, window: HWND) -> Result<String> {
+        let view = self.application_view(window)?;
+        if !thumbnail_window_is(&view, window) {
+            return Err(layout_mismatch());
+        }
+        call_get_app_id(&view)
+    }
+
     fn set_cloak_and_taskbar_button(&self, window: HWND, cloak: bool) -> Result<()> {
         self.set_cloak(window, cloak)?;
         remember_cloak(window, cloak);
@@ -279,7 +320,7 @@ impl Shell {
         let view = self.application_view(window)?;
         if !thumbnail_window_is(&view, window) {
             LAYOUT_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-            return Err(Error::new(E_UNEXPECTED, "IApplicationView layout mismatch"));
+            return Err(layout_mismatch());
         }
         SET_CLOAK_CALLS.fetch_add(1, Ordering::Relaxed);
         call_set_cloak(&view, if cloak { CLOAK_ON } else { CLOAK_OFF })

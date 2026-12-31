@@ -5,12 +5,29 @@ What changed in each release, newest first. Downloads are on
 
 ## Unreleased
 
+- **Drag a whole workspace to another screen, or to another place on its own.** In the overview,
+  drag a workspace's tile between any two tiles. A mark shows where it will land. It leaves its
+  screen and joins the other, so 4 and 3 become 3 and 4, and the workspaces after it get new
+  numbers. Its windows, its name, its picture and the app rules that name its screen go with it.
+  Each screen keeps 2 to 9 workspaces, so a drag that would break that is refused with a note.
+- **The number and name under a tile are part of the tile.** A click there now switches to that
+  workspace. It used to close the overview.
+- **Make the indicator bigger or smaller.** In Settings, Indicator, drag the small square at the
+  card's corner on the screen picture, or use **Size** below it: 50 to 300 percent, for every
+  screen or for one. The picture now shows the indicator at its true size next to the screen. It
+  stays the size you know until you change it (`[indicator] size`).
 - **Switching while another program is busy with the keyboard no longer ends des-k.** With the
   Copilot key set to act as Right Ctrl, a second key could end des-k in the middle of a switch, if
   another program was slow to pass keys on or typed at that moment. Every hidden window came back,
   and the shortcuts stopped until you started des-k again.
 - **A shortcut works again on the next press.** At such a moment des-k could also miss that you let
   go of a key, such as Win+F, and then ignored your next press of it.
+- **Dragging the indicator saves its place.** In Settings, Indicator, Custom, the card followed the
+  mouse on the screen picture, but letting go lost the new place. It now stays where you drop it.
+- **Your taskbar keeps its order.** Taskbar buttons came back from another workspace in the order
+  the windows were stacked, so a button you had dragged moved. des-k now reads the taskbar's order
+  before it leaves a workspace, and adds the buttons back in it. A workspace you drag to another
+  number or screen keeps its order too.
 
 ## 0.11.0 (2026-12-15)
 

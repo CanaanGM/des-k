@@ -21,6 +21,7 @@ mod settings_page;
 mod setup;
 #[cfg(test)]
 mod snapshot;
+mod taskbar;
 mod touchpad;
 mod tray;
 mod tray_menu;
@@ -266,6 +267,7 @@ fn run() -> windows::core::Result<()> {
     keys::spawn(main_thread());
     setup::start();
     touchpad::spawn(main_thread());
+    taskbar::start();
     tray::init();
     tray::installed(install::outcome());
     if ws::pause::paused() {

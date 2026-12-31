@@ -319,21 +319,32 @@ pub(super) fn switch_to(state: &mut State, hmonitor: HMONITOR, name: &str, targe
 fn hide_shown_workspace(state: &mut State, shell: &Shell, hmonitor: HMONITOR, name: &str, active: usize, keep: Option<HWND>, focused: HWND) -> Option<bool> {
     let hides_top_first = to_hide(crate::cloak::layout_unknown(), || app_windows_on(hmonitor), keep, &state.pinned);
     let list: Vec<(String, usize, isize)> = hides_top_first.iter().map(|window| (name.to_string(), active, window.0 as isize)).collect();
+    let reading = ask_for_the_taskbar(state, hmonitor, name, &hides_top_first);
     if list_then_save(state, &list).is_err() {
         indicator::show(hmonitor, card(state, name, active, settings::get().count_for(name)).with(Says::NotSaved));
         return None;
     }
+    remember_taskbar_order(state, shell, &hides_top_first, reading);
     Some(cloak_listed(state, shell, &hides_top_first, focused))
 }
 
 fn show_target_workspace(state: &mut State, shell: &Shell, name: &str, target: usize) -> Vec<RawWindow> {
+    let shown = show_in_taskbar_order(state, shell, name, target);
     let monitor = state.monitors.get_mut(name).expect("made above");
-    let (shown, still_hidden) = show_all(std::mem::take(&mut monitor.hidden[target]), |raw| uncloak(shell, raw));
-    monitor.hidden[target] = still_hidden;
     monitor.last_switch = Some((Instant::now(), monitor.active));
     monitor.active = target;
     shown_changed();
     monitor.minimized_by_show_desktop.clear();
+    shown
+}
+
+pub(super) fn show_in_taskbar_order(state: &mut State, shell: &Shell, name: &str, workspace: usize) -> Vec<RawWindow> {
+    let list = std::mem::take(&mut monitor_mut(state, name).hidden[workspace]);
+    let (mut shown, mut still_hidden) = show_all(list, |raw| uncloak_with(raw, |window| shell.uncloak_before_its_taskbar_button(window)));
+    let without_a_button = add_buttons_in_taskbar_order(shell, &state.taskbar_order, &shown);
+    shown.retain(|raw| !without_a_button.contains(raw));
+    still_hidden.extend(without_a_button);
+    monitor_mut(state, name).hidden[workspace] = still_hidden;
     shown
 }
 
@@ -415,6 +426,10 @@ pub(super) fn show_all(list: Vec<isize>, mut show: impl FnMut(isize) -> Option<b
 }
 
 pub(super) fn uncloak(shell: &Shell, raw: isize) -> Option<bool> {
+    uncloak_with(raw, |window| shell.uncloak(window))
+}
+
+fn uncloak_with(raw: isize, show: impl FnOnce(HWND) -> windows::core::Result<()>) -> Option<bool> {
     let window = HWND(raw as *mut _);
     if !win::is_window(Some(window)).as_bool() {
         return None;
@@ -422,7 +437,7 @@ pub(super) fn uncloak(shell: &Shell, raw: isize) -> Option<bool> {
     if crate::cloak::layout_unknown() {
         return Some(false);
     }
-    Some(shell.uncloak(window).inspect_err(|e| if !crate::cloak::layout_unknown() { error!("uncloak {raw:#x} failed: {e}, kept to try again") }).is_ok())
+    Some(show(window).inspect_err(|e| if !crate::cloak::layout_unknown() { error!("uncloak {raw:#x} failed: {e}, kept to try again") }).is_ok())
 }
 
 pub fn show_workspace(device: &str, workspace: usize) {

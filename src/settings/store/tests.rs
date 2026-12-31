@@ -33,7 +33,7 @@ fn every_setting_is_logged_by_name_once_so_the_change_log_can_compare_them_one_b
     let mut unique = names.clone();
     unique.sort();
     unique.dedup();
-    assert_eq!((names.len(), unique.len()), (73, 73));
+    assert_eq!((names.len(), unique.len()), (74, 74));
 }
 
 #[test]

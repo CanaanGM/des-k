@@ -725,14 +725,15 @@ footer .footnote:empty { display: none; }
     <li>The tray opens a file or a page through the desktop's own shell view, so it runs inside explorer. <code>ShellWindows</code> finds the desktop, its top level browser hands out the active view, and that view hands out only <code>IDispatch</code>: asking it for <code>IShellFolderViewDual</code> straight away fails with <code>E_NOINTERFACE</code>, so des-k asks the <code>IDispatch</code> for it. The view's <code>Application</code> is the shell dispatch whose <code>ShellExecute</code> opens the path. The <code>VARIANT</code> that names the desktop is filled as <code>VT_I4</code> holding <code>CSIDL_DESKTOP</code>, so the shell reads the form its type names.</li>
   </ul>
   <p>des-k's own windows answer UI Automation, which Narrator reads, with small providers des-k builds itself. They are the only COM objects des-k makes. The <code>windows</code> crate's <code>implement</code> builds their tables and counts their references. A list of numbers or objects des-k hands back is a <code>SAFEARRAY</code> made at the size it fills, and UI Automation frees it. Putting an object into one adds a reference of its own.</p>
+  <p>des-k also reads the taskbar through UI Automation, on a thread that does nothing else. It asks for the buttons and their names, ids and places in one call. It gets back a copy with no link to explorer, so nothing it holds can go stale. A method can succeed and still give no object, which the <code>windows</code> crate reports as an error with a success code. des-k takes that as "no buttons".</p>
   <p>Cloaking a window leaves its taskbar button behind. So des-k removes the button with <code>DeleteTab</code>, and adds it back with <code>AddTab</code> when it shows the window again.</p>
 </section>
 
 <section class="card" id="undocumented-view">
   <p class="kicker">Kind of call</p>
   <h2>The shell's undocumented window view</h2>
-  <p>Windows' own virtual desktops hide a window by asking the shell to cloak it, through an interface called <code>IApplicationView</code>. Microsoft doesn't document it. des-k calls three of its methods by their place in the object's table of pointers, called a slot. They are <code>GetViewForHwnd</code> (slot 6 of the view collection), <code>GetThumbnailWindow</code> (slot 9 of a view) and <code>SetCloak</code> (slot 12 of a view).</p>
-  <p>Slots 0 to 2 are the ones every COM object has. The layout comes from Ciantic's AltTabAccessor (MIT license), and was checked on Windows 11 25H2.</p>
+  <p>Windows' own virtual desktops hide a window by asking the shell to cloak it, through an interface called <code>IApplicationView</code>. Microsoft doesn't document it. des-k calls four of its methods by their place in the object's table of pointers, called a slot. They are <code>GetViewForHwnd</code> (slot 6 of the view collection), <code>GetThumbnailWindow</code> (slot 9 of a view), <code>SetCloak</code> (slot 12 of a view) and <code>GetAppUserModelId</code> (slot 17 of a view).</p>
+  <p>Slots 0 to 2 are the ones every COM object has. The layout comes from Ciantic's AltTabAccessor (MIT license), and was checked on Windows 11 25H2. Slot 17 comes from Ciantic's VirtualDesktopAccessor (MIT license), which has the same first 13 slots.</p>
   <p><strong>Why <code>unsafe</code>:</strong> nothing describes this interface to Rust. des-k reads a function pointer out of the table, turns it into a function type it wrote itself, and calls it. If a Windows update moved the slots, the same call would run a different method.</p>
   <p><strong>What keeps it sound:</strong></p>
   <ul>
@@ -743,8 +744,10 @@ footer .footnote:empty { display: none; }
     <li>Before every <code>SetCloak</code>, <code>GetThumbnailWindow</code> must give back the same window. If it doesn't, the slots have moved, and des-k refuses to call <code>SetCloak</code>. After three refusals with no cloak since start, the tray warns that hiding doesn't work.</li>
     <li>Each pointer Windows hands back is wrapped at once in a value that releases it when dropped, so it is released exactly once.</li>
     <li><code>SetCloak</code> gets cloak type 1, then 2 to cloak or 0 to show.</li>
+    <li><code>GetAppUserModelId</code> is called only after the same check of <code>GetThumbnailWindow</code>. It hands back a string, or null. des-k copies the string and frees it with <code>CoTaskMemFree</code>.</li>
   </ul>
   <p>Hiding a window cloaks it first, then removes its taskbar button. If the taskbar step fails, the window is already cloaked, so the caller must show it again or keep it in its lists.</p>
+  <p>A switch shows every window first, then adds their buttons in the kept order. A window stays in <code>cloak.rs</code>'s own list until its button is back, so the crash handler adds a missing one.</p>
 </section>
 
 <section class="card" id="processes-and-tokens">

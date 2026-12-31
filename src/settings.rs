@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub(crate) mod edit;
 pub(crate) mod parse;
+pub(crate) mod rearrange;
 pub(crate) mod store;
 
 use parse::{NAMED_KEYS, action};
@@ -101,11 +102,16 @@ pub struct Pos {
     pub gap: u32,
     pub x: f64,
     pub y: f64,
+    pub size: u32,
 }
+
+pub const SIZE_LEAST: u32 = 50;
+pub const SIZE_USUAL: u32 = 100;
+pub const SIZE_MOST: u32 = 300;
 
 impl Default for Pos {
     fn default() -> Self {
-        Pos { spot: Spot::Center, gap: 24, x: 50.0, y: 50.0 }
+        Pos { spot: Spot::Center, gap: 24, x: 50.0, y: 50.0, size: SIZE_USUAL }
     }
 }
 
@@ -115,11 +121,12 @@ pub struct PosOverride {
     pub gap: Option<u32>,
     pub x: Option<f64>,
     pub y: Option<f64>,
+    pub size: Option<u32>,
 }
 
 impl PosOverride {
     pub fn over(&self, d: Pos) -> Pos {
-        Pos { spot: self.spot.unwrap_or(d.spot), gap: self.gap.unwrap_or(d.gap), x: self.x.unwrap_or(d.x), y: self.y.unwrap_or(d.y) }
+        Pos { spot: self.spot.unwrap_or(d.spot), gap: self.gap.unwrap_or(d.gap), x: self.x.unwrap_or(d.x), y: self.y.unwrap_or(d.y), size: self.size.unwrap_or(d.size) }
     }
 }
 
@@ -296,6 +303,18 @@ pub enum Pick {
 }
 
 impl Pick {
+    pub fn as_the_file_holds_it(&self) -> toml_edit::Value {
+        match self {
+            Pick::None => "".into(),
+            Pick::Picture(f) | Pick::Folder(f) => f.as_str().into(),
+            Pick::Set(v) => {
+                let mut list: toml_edit::Array = v.iter().map(String::as_str).collect();
+                list.fmt();
+                list.into()
+            }
+        }
+    }
+
     pub fn key(&self) -> String {
         match self {
             Pick::None => String::new(),
@@ -448,9 +467,10 @@ spot = "center"             # top-left, top, top-right, left, center, right, bot
 gap = 24                    # 0 to 400: pixels from the screen's edges at 100% scale (center ignores it)
 x = 50                      # 0 to 100, with spot = "custom": the card's center, in percent of the screen
 y = 50
+size = 100                  # 50 to 300: how big it is, in percent of its usual size
 hold_ms = 550               # 0 to 5000
 fade_ms = 200               # 0 to 2000
-# A screen can have its own place: a table named by its id (spec 0016), with any of spot, gap, x, y.
+# A screen can have its own place and size: a table named by its id (spec 0016), with any of spot, gap, x, y, size.
 # [indicator.screens."DEL-A1B2-12345"]
 # spot = "top-right"
 
@@ -575,6 +595,7 @@ do = "notifications"
 pub const ATTENTION_TEXT: &str = "{{appname}} misses you";
 pub const ATTENTION_MAX: usize = 100;
 pub const NAME_MAX: usize = 32;
+pub const WORKSPACE_COUNTS: std::ops::RangeInclusive<usize> = 2..=9;
 pub const APPS_MAX: usize = 64;
 
 pub struct Current(Guard<Arc<Loaded>>);
