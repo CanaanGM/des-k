@@ -689,6 +689,7 @@ footer .footnote:empty { display: none; }
     <li>The switch waits for that list for at most 100 ms. After that it goes on with the order it knew before.</li>
     <li>For 700 ms after a switch it does not read at all, since you had no time to drag a button. Flipping through workspaces costs nothing extra.</li>
     <li>A window it finds no button for, or that you sent to the workspace, comes last.</li>
+    <li>The order belongs to the windows, not to a workspace's number. A workspace you drag to another number or screen keeps it.</li>
     <li>The order lives in memory only. After a restart of des-k, the first trip away reads it again.</li>
   </ul>
   <p>Buttons that never left, such as a pinned window's or a Store app's, stay where they are. The ones that come back go after them.</p>

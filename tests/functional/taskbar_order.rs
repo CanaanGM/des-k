@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 
 use crate::desk::Desk;
 use crate::helper::Helper;
-use crate::shortcuts::jump;
+use crate::shortcuts::{digit, jump};
+use crate::windows_des_k_opens::open_the_overview;
 use crate::{ACTS_WITHIN, FOCUS_HOLDS_FOR, NOTHING_HAPPENS_FOR, input, look, screen_reader};
 
 const MAIN_TASKBAR: &str = "Shell_TrayWnd";
@@ -68,20 +69,26 @@ fn leave_and_come_back(helper: &Helper) {
     std::thread::sleep(NOTHING_HAPPENS_FOR);
 }
 
-#[test]
-#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
-fn taskbar_buttons_come_back_in_the_order_you_left_them_in_and_not_in_stacking_order() {
-    let desk = Desk::start("taskbar_order", "");
+fn three_apps_with_a_moved_to_the_end(desk: &Desk) -> Helper {
     let ids = ["a", "b", "c"].map(|letter| format!("{APP_ID_START}{letter}"));
     let helper = Helper::open_as_apps(&["des-k functional taskbar A", "des-k functional taskbar B", "des-k functional taskbar C"], &ids.each_ref().map(String::as_str));
     let [a, b, c] = helper.windows[..] else { panic!("three helper windows expected") };
     input::put_mouse_on_primary_screen();
-    wait_for_buttons("after they opened", &desk, |buttons| buttons.len() == 3);
+    wait_for_buttons("after they opened", desk, |buttons| buttons.len() == 3);
     move_button_to_the_end(b);
     move_button_to_the_end(c);
     move_button_to_the_end(a);
     stack_top_first(&[c, a, b]);
-    wait_for_buttons("after a, the first one, moved to the end", &desk, |buttons| letters(buttons) == "bca");
+    wait_for_buttons("after a, the first one, moved to the end", desk, |buttons| letters(buttons) == "bca");
+    helper
+}
+
+#[test]
+#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
+fn taskbar_buttons_come_back_in_the_order_you_left_them_in_and_not_in_stacking_order() {
+    let desk = Desk::start("taskbar_order", "");
+    let helper = three_apps_with_a_moved_to_the_end(&desk);
+    let [a, b, c] = helper.windows[..] else { panic!("three helper windows expected") };
 
     leave_and_come_back(&helper);
     wait_for_buttons("after a switch to workspace 2 and back (bca expected, cab is the stacking order)", &desk, |buttons| letters(buttons) == "bca");
@@ -107,4 +114,23 @@ fn two_windows_of_one_app_and_another_app_keep_their_taskbar_places() {
 
     leave_and_come_back(&helper);
     wait_for_buttons(&format!("after a switch to workspace 2 and back ({before:?} expected)"), &desk, |buttons| *buttons == before);
+}
+
+#[test]
+#[ignore = "drives the real desktop: cargo test --test functional -- --ignored --test-threads=1, with your des-k quit"]
+fn a_workspace_dragged_to_another_number_keeps_the_order_of_its_taskbar_buttons() {
+    let desk = Desk::start("taskbar_order_after_a_drag", "");
+    let helper = three_apps_with_a_moved_to_the_end(&desk);
+    let tiles = screen_reader::workspace_tile_centers(open_the_overview());
+    let past_the_first_tile = POINT { x: tiles[0].x - (tiles[1].x - tiles[0].x) * 3 / 4, y: tiles[0].y };
+
+    input::drag(tiles[1], past_the_first_tile);
+    desk.wait_for_log("workspace 2 is now", ACTS_WITHIN);
+    input::press(&[digit(1)]);
+    look::eventually("1 is now the empty workspace, so the helper windows hide", ACTS_WITHIN, || helper.all_hidden());
+    std::thread::sleep(NOTHING_HAPPENS_FOR);
+    input::press(&[digit(2)]);
+    look::eventually("the helper windows shown on workspace 2, their new number", ACTS_WITHIN, || helper.all_shown());
+    std::thread::sleep(NOTHING_HAPPENS_FOR);
+    wait_for_buttons("after their workspace went from 1 to 2 (bca expected, cab is the stacking order)", &desk, |buttons| letters(buttons) == "bca");
 }

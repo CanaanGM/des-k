@@ -71,7 +71,7 @@ fn the_overview_opens_on_win_tab_and_escape_closes_it_where_you_were() {
     look::stays("the helper windows stay shown", NOTHING_HAPPENS_FOR, || helper.all_shown());
 }
 
-fn open_the_overview() -> HWND {
+pub fn open_the_overview() -> HWND {
     input::press_and_let_des_k_take_focus(&OVERVIEW);
     look::eventually("the overview to open", ACTS_WITHIN, overview_shown);
     look::eventually("the overview to have the keyboard", ACTS_WITHIN, || has_the_keyboard(OVERVIEW_CLASS));

@@ -145,3 +145,15 @@ fn with_one_screen_a_rule_for_any_screen_follows_too() {
 fn reordering_workspaces_with_no_look_or_rule_of_their_own_writes_nothing() {
     assert!(edit(&settings_of("workspaces = 4\n"), &into_gap(("L", 0), ("L", 4)), false, key_as_typed).is_none());
 }
+
+#[test]
+fn each_screens_indicator_keeps_its_place_and_size_when_a_workspace_moves_since_they_belong_to_the_screen() {
+    let sized = "workspaces = 4\n[indicator]\nsize = 150\n[indicator.screens.L]\nsize = 80\ngap = 40\n[names]\nws1 = \"Mail\"\n";
+    let now = settings_of(&after(sized, &into_gap(("L", 0), ("R", 1)), false));
+    let before = settings_of(sized);
+    assert_eq!((now.count_for("L"), now.count_for("R")), (3, 5));
+    for screen in ["L", "R"] {
+        assert_eq!(now.indicator_pos_for(screen), before.indicator_pos_for(screen));
+    }
+    assert_eq!((now.indicator_pos_for("L").size, now.indicator_pos_for("R").size), (80, 150));
+}

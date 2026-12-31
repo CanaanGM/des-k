@@ -329,16 +329,22 @@ fn hide_shown_workspace(state: &mut State, shell: &Shell, hmonitor: HMONITOR, na
 }
 
 fn show_target_workspace(state: &mut State, shell: &Shell, name: &str, target: usize) -> Vec<RawWindow> {
+    let shown = show_in_taskbar_order(state, shell, name, target);
     let monitor = state.monitors.get_mut(name).expect("made above");
-    let (mut shown, mut still_hidden) = show_all(std::mem::take(&mut monitor.hidden[target]), |raw| uncloak_with(raw, |window| shell.uncloak_before_its_taskbar_button(window)));
-    let without_a_button = add_buttons_in_taskbar_order(shell, &state.taskbar_order, &shown);
-    shown.retain(|raw| !without_a_button.contains(raw));
-    still_hidden.extend(without_a_button);
-    monitor.hidden[target] = still_hidden;
     monitor.last_switch = Some((Instant::now(), monitor.active));
     monitor.active = target;
     shown_changed();
     monitor.minimized_by_show_desktop.clear();
+    shown
+}
+
+pub(super) fn show_in_taskbar_order(state: &mut State, shell: &Shell, name: &str, workspace: usize) -> Vec<RawWindow> {
+    let list = std::mem::take(&mut monitor_mut(state, name).hidden[workspace]);
+    let (mut shown, mut still_hidden) = show_all(list, |raw| uncloak_with(raw, |window| shell.uncloak_before_its_taskbar_button(window)));
+    let without_a_button = add_buttons_in_taskbar_order(shell, &state.taskbar_order, &shown);
+    shown.retain(|raw| !without_a_button.contains(raw));
+    still_hidden.extend(without_a_button);
+    monitor_mut(state, name).hidden[workspace] = still_hidden;
     shown
 }
 

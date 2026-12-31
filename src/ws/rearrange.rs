@@ -214,6 +214,8 @@ pub fn rearrange(from: (&str, usize), to: (&str, usize)) -> Result<usize, Refuse
 fn move_windows(state: &mut State, ready: &Ready) -> usize {
     let (Some(shell), Some(allowed)) = (&ready.shell, hiding_allowed(state)) else { return 0 };
     let (from, to) = (&ready.rearrange.from.0, &ready.rearrange.to.0);
+    let reading = ask_for_the_taskbar(state, ready.monitors.0, from, &ready.leaving_view);
+    remember_taskbar_order(state, shell, &ready.leaving_view, reading);
     let landings: Vec<(HWND, Landed)> = ready
         .top_first
         .iter()
@@ -246,10 +248,8 @@ fn move_windows(state: &mut State, ready: &Ready) -> usize {
 }
 
 fn show_what_is_listed_as_shown(state: &mut State, shell: &Shell, id: &str) {
-    let monitor = monitor_mut(state, id);
-    let active = monitor.active;
-    let (_, still_hidden) = show_all(std::mem::take(&mut monitor.hidden[active]), |raw| uncloak(shell, raw));
-    monitor.hidden[active] = still_hidden;
+    let active = monitor_mut(state, id).active;
+    show_in_taskbar_order(state, shell, id, active);
 }
 
 #[cfg(test)]

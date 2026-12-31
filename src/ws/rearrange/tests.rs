@@ -93,6 +93,18 @@ fn hidden_windows_go_with_their_workspace_and_both_screens_keep_showing_what_the
 }
 
 #[test]
+fn a_moved_workspace_keeps_the_order_of_its_taskbar_buttons_under_its_new_number_and_screen() {
+    let mut state = two_screens();
+    state.taskbar_order = vec![50, 31, 30, 10];
+    renumber(&mut state, &into_gap(("L", 2), ("R", 0)));
+    for raw in [31, 30] {
+        claim(&mut state, raw, "you moved its workspace");
+    }
+    assert_eq!(state.monitors["R"].hidden[0], [30, 31], "stacked top first");
+    assert_eq!(in_taskbar_order(&state.taskbar_order, &state.monitors["R"].hidden[0]), [31, 30]);
+}
+
+#[test]
 fn dragging_the_shown_workspace_away_shows_the_one_that_takes_its_place_or_the_new_last() {
     let mut state = two_screens();
     renumber(&mut state, &into_gap(("L", 1), ("R", 3)));
